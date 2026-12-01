@@ -3,7 +3,7 @@ import { Shield, Lock, Mail, Building, User, ArrowRight, AlertCircle } from 'luc
 import { authApi } from '../api/authApi';
 import GoogleSignInButton from '../components/GoogleSignInButton';
 
-export default function Register({ onRegisterSuccess, onSwitchToLogin }) {
+export default function Register({ onRegisterSuccess, onSwitchToLogin, onNavigate }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
@@ -173,6 +173,37 @@ export default function Register({ onRegisterSuccess, onSwitchToLogin }) {
           >
             Sign In
           </span>
+        </div>
+
+        {/* Legal Links */}
+        <div style={{ marginTop: '14px', textAlign: 'center', fontSize: '11.5px', color: '#64748B', lineHeight: 1.5 }}>
+          By creating an account, you agree to our{' '}
+          <a
+            href="/terms"
+            onClick={(e) => {
+              if (onNavigate) {
+                e.preventDefault();
+                onNavigate('terms');
+              }
+            }}
+            style={{ color: '#2563EB', fontWeight: 600, textDecoration: 'none' }}
+          >
+            Terms of Service
+          </a>{' '}
+          and{' '}
+          <a
+            href="/privacy"
+            onClick={(e) => {
+              if (onNavigate) {
+                e.preventDefault();
+                onNavigate('privacy');
+              }
+            }}
+            style={{ color: '#2563EB', fontWeight: 600, textDecoration: 'none' }}
+          >
+            Privacy Policy
+          </a>
+          .
         </div>
       </div>
     </div>

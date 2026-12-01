@@ -123,6 +123,7 @@ export default function LandingPage({
   onLaunchWorkspace,
   onOpenAuth,
   onDemoLoginSuccess,
+  onNavigate,
 }) {
   const [selectedPreviewType, setSelectedPreviewType] = useState('policy');
   const [launchingDemo, setLaunchingDemo] = useState(false);
@@ -771,8 +772,33 @@ export default function LandingPage({
             <Shield size={16} color="#2563EB" />
             <span>TwinCover — Commercial Insurance Verification & Renewal Platform</span>
           </div>
-          <div>
-            100% Local Sovereign AI Node • Zero Offsite Data Retention
+          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap', justifyContent: 'center' }}>
+            <span>100% Local Sovereign AI Node • Zero Offsite Data Retention</span>
+            <span style={{ color: '#CBD5E1' }}>|</span>
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                if (onNavigate) {
+                  e.preventDefault();
+                  onNavigate('privacy');
+                }
+              }}
+              style={{ color: '#2563EB', fontWeight: 600, textDecoration: 'none' }}
+            >
+              Privacy Policy
+            </a>
+            <a
+              href="/terms"
+              onClick={(e) => {
+                if (onNavigate) {
+                  e.preventDefault();
+                  onNavigate('terms');
+                }
+              }}
+              style={{ color: '#2563EB', fontWeight: 600, textDecoration: 'none' }}
+            >
+              Terms of Service
+            </a>
           </div>
         </div>
       </footer>

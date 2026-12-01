@@ -3,7 +3,7 @@ import { Shield, Lock, Mail, ArrowRight, AlertCircle, KeyRound, Sparkles } from 
 import { authApi } from '../api/authApi';
 import GoogleSignInButton from '../components/GoogleSignInButton';
 
-export default function Login({ onLoginSuccess, onSwitchToRegister }) {
+export default function Login({ onLoginSuccess, onSwitchToRegister, onNavigate }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
@@ -159,6 +159,37 @@ export default function Login({ onLoginSuccess, onSwitchToRegister }) {
           >
             Create Broker Account
           </span>
+        </div>
+
+        {/* Legal Links */}
+        <div style={{ marginTop: '14px', textAlign: 'center', fontSize: '11.5px', color: '#64748B', lineHeight: 1.5 }}>
+          By signing in, you agree to our{' '}
+          <a
+            href="/terms"
+            onClick={(e) => {
+              if (onNavigate) {
+                e.preventDefault();
+                onNavigate('terms');
+              }
+            }}
+            style={{ color: '#2563EB', fontWeight: 600, textDecoration: 'none' }}
+          >
+            Terms of Service
+          </a>{' '}
+          and{' '}
+          <a
+            href="/privacy"
+            onClick={(e) => {
+              if (onNavigate) {
+                e.preventDefault();
+                onNavigate('privacy');
+              }
+            }}
+            style={{ color: '#2563EB', fontWeight: 600, textDecoration: 'none' }}
+          >
+            Privacy Policy
+          </a>
+          .
         </div>
       </div>
     </div>

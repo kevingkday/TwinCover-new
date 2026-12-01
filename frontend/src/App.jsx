@@ -10,14 +10,53 @@ import ProducerCopilot from './pages/ProducerCopilot';
 import TemplateEditor from './pages/TemplateEditor';
 import AdminDashboard from './pages/AdminDashboard';
 import Profile from './pages/Profile';
+import PrivacyPolicy from './pages/PrivacyPolicy';
+import TermsOfService from './pages/TermsOfService';
 import { authApi } from './api/authApi';
+
+const DEFAULT_TITLE = 'TwinCover — Commercial Policy Verification & Producer Copilot';
+
+function getPageFromPathname(pathname) {
+  const normalized = (pathname || '/').replace(/\/+$/, '') || '/';
+  if (normalized === '/privacy' || normalized === '/privacy-policy') return 'privacy';
+  if (normalized === '/terms' || normalized === '/terms-of-service') return 'terms';
+  return 'home';
+}
+
+function getPathnameForPage(page) {
+  if (page === 'privacy') return '/privacy';
+  if (page === 'terms') return '/terms';
+  return '/';
+}
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(authApi.isAuthenticated());
   const [currentUser, setCurrentUser] = useState(authApi.getCurrentUser());
-  const [activePage, setActivePage] = useState('home'); // 'home' | 'copilot' | 'clients' | 'workspace' | 'templates' | 'admin' | 'profile' | 'login' | 'register'
+  const [activePage, setActivePage] = useState(() => getPageFromPathname(window.location.pathname)); // 'home' | 'copilot' | 'clients' | 'workspace' | 'templates' | 'admin' | 'profile' | 'login' | 'register' | 'privacy' | 'terms'
   const [selectedClientId, setSelectedClientId] = useState(null);
   const [isHealthModalOpen, setIsHealthModalOpen] = useState(false);
+
+  const navigateTo = (page) => {
+    setActivePage(page);
+    if (page !== 'workspace') {
+      setSelectedClientId(null);
+    }
+    const targetPath = getPathnameForPage(page);
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ page }, '', targetPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  useEffect(() => {
+    if (activePage === 'privacy') {
+      document.title = 'Privacy Policy — TwinCover';
+    } else if (activePage === 'terms') {
+      document.title = 'Terms of Service — TwinCover';
+    } else {
+      document.title = DEFAULT_TITLE;
+    }
+  }, [activePage]);
 
   useEffect(() => {
     setIsAuthenticated(authApi.isAuthenticated());
@@ -26,19 +65,31 @@ export default function App() {
       window.history.replaceState(null, '', '/');
     }
 
+    const handlePopState = () => {
+      const nextPage = getPageFromPathname(window.location.pathname);
+      setActivePage(nextPage);
+      if (nextPage !== 'workspace') {
+        setSelectedClientId(null);
+      }
+    };
+
     const handleUnauthorized = () => {
       setIsAuthenticated(false);
       setCurrentUser(null);
-      setActivePage('login');
+      navigateTo('login');
     };
+    window.addEventListener('popstate', handlePopState);
     window.addEventListener('twincover:unauthorized', handleUnauthorized);
-    return () => window.removeEventListener('twincover:unauthorized', handleUnauthorized);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('twincover:unauthorized', handleUnauthorized);
+    };
   }, []);
 
   const handleLoginSuccess = () => {
     setIsAuthenticated(true);
     setCurrentUser(authApi.getCurrentUser());
-    setActivePage('copilot');
+    navigateTo('copilot');
   };
 
   const handleLogout = () => {
@@ -48,19 +99,14 @@ export default function App() {
 
   const handleOpenClientWorkspace = (clientId) => {
     setSelectedClientId(clientId);
-    setActivePage('workspace');
+    navigateTo('workspace');
   };
 
   return (
     <div className="app-container" style={{ display: 'flex', flexDirection: 'column' }}>
       <Navbar
         activePage={activePage}
-        setActivePage={(page) => {
-          setActivePage(page);
-          if (page !== 'workspace') {
-            setSelectedClientId(null);
-          }
-        }}
+        setActivePage={navigateTo}
         onOpenHealthModal={() => setIsHealthModalOpen(true)}
         isAuthenticated={isAuthenticated}
         currentUser={currentUser}
@@ -71,9 +117,24 @@ export default function App() {
         {activePage === 'home' && (
           <LandingPage
             isAuthenticated={isAuthenticated}
-            onLaunchWorkspace={() => setActivePage('copilot')}
-            onOpenAuth={(mode) => setActivePage(mode === 'register' ? 'register' : 'login')}
+            onLaunchWorkspace={() => navigateTo('copilot')}
+            onOpenAuth={(mode) => navigateTo(mode === 'register' ? 'register' : 'login')}
             onDemoLoginSuccess={handleLoginSuccess}
+            onNavigate={navigateTo}
+          />
+        )}
+
+        {activePage === 'privacy' && (
+          <PrivacyPolicy
+            onBackHome={() => navigateTo('home')}
+            onOpenTerms={() => navigateTo('terms')}
+          />
+        )}
+
+        {activePage === 'terms' && (
+          <TermsOfService
+            onBackHome={() => navigateTo('home')}
+            onOpenPrivacy={() => navigateTo('privacy')}
           />
         )}
 
@@ -84,14 +145,16 @@ export default function App() {
         {activePage === 'login' && (
           <Login
             onLoginSuccess={handleLoginSuccess}
-            onSwitchToRegister={() => setActivePage('register')}
+            onSwitchToRegister={() => navigateTo('register')}
+            onNavigate={navigateTo}
           />
         )}
 
         {activePage === 'register' && (
           <Register
             onRegisterSuccess={handleLoginSuccess}
-            onSwitchToLogin={() => setActivePage('login')}
+            onSwitchToLogin={() => navigateTo('login')}
+            onNavigate={navigateTo}
           />
         )}
 
