@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text, Boolean
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Text, Boolean, Float
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.core.database import Base
@@ -13,6 +13,7 @@ class User(Base):
     hashed_password = Column(String(255), nullable=False)
     full_name = Column(String(255), nullable=False, default="")
     agency_name = Column(String(255), nullable=False, default="TwinCover Commercial Advisors")
+    intake_alias = Column(String(100), unique=True, index=True, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -24,6 +25,7 @@ class User(Base):
         foreign_keys="Submission.broker_id",
         cascade="all, delete-orphan"
     )
+    inbound_emails = relationship("InboundEmail", back_populates="user", cascade="all, delete-orphan")
 
 
 class Client(Base):
@@ -264,3 +266,41 @@ class SubmissionJob(Base):
     completed_at = Column(DateTime(timezone=True), nullable=True)
 
     submission = relationship("Submission", back_populates="jobs")
+
+
+class InboundEmail(Base):
+    """
+    Universal Forward & BCC Email Intake (`inbound_emails`).
+    Stores inbound client/underwriter emails routed through `{intake_alias}@{INTAKE_EMAIL_DOMAIN}`,
+    tracks deterministic deal matching, and feeds the Intake Inbox & Immutable Evidence Vault.
+    """
+    __tablename__ = "inbound_emails"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    submission_id = Column(Integer, ForeignKey("submissions.id", ondelete="SET NULL"), nullable=True, index=True)
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="SET NULL"), nullable=True, index=True)
+    message_id = Column(String(255), unique=True, index=True, nullable=False)
+    in_reply_to = Column(String(255), index=True, nullable=True)
+    from_address = Column(String(255), nullable=False, index=True)
+    from_name = Column(String(255), nullable=True)
+    to_addresses_json = Column(Text, nullable=True)
+    cc_addresses_json = Column(Text, nullable=True)
+    subject = Column(String(500), nullable=False, default="")
+    body_text = Column(Text, nullable=True)
+    cleaned_body_text = Column(Text, nullable=True)
+    attachments_meta_json = Column(Text, nullable=True)
+    match_status = Column(
+        String(50),
+        nullable=False,
+        default="needs_review",
+        index=True
+    )  # auto_matched, needs_review, assigned, archived
+    match_reason = Column(Text, nullable=True)
+    match_confidence = Column(Float, nullable=True)
+    received_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    user = relationship("User", back_populates="inbound_emails")
+    submission = relationship("Submission")
+    client = relationship("Client")

@@ -8,11 +8,13 @@ CREATE TABLE IF NOT EXISTS users (
     hashed_password TEXT NOT NULL,
     full_name TEXT NOT NULL DEFAULT '',
     agency_name TEXT NOT NULL DEFAULT 'TwinCover Commercial Advisors',
+    intake_alias TEXT UNIQUE,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_intake_alias ON users(intake_alias);
 
 -- 2. Clients Table (Broker Tenant Scoped)
 CREATE TABLE IF NOT EXISTS clients (
@@ -185,3 +187,49 @@ CREATE TABLE IF NOT EXISTS submission_jobs (
 CREATE INDEX IF NOT EXISTS idx_submission_jobs_submission_id ON submission_jobs(submission_id);
 CREATE INDEX IF NOT EXISTS idx_submission_jobs_broker_id ON submission_jobs(broker_id);
 CREATE INDEX IF NOT EXISTS idx_submission_jobs_status ON submission_jobs(status);
+
+-- 11. Inbound Emails Table (Universal Forward & BCC Email Intake)
+CREATE TABLE IF NOT EXISTS inbound_emails (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    submission_id INTEGER REFERENCES submissions(id) ON DELETE SET NULL,
+    client_id INTEGER REFERENCES clients(id) ON DELETE SET NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    in_reply_to TEXT,
+    from_address TEXT NOT NULL,
+    from_name TEXT,
+    to_addresses_json TEXT,
+    cc_addresses_json TEXT,
+    subject TEXT NOT NULL DEFAULT '',
+    body_text TEXT,
+    cleaned_body_text TEXT,
+    attachments_meta_json TEXT,
+    match_status TEXT NOT NULL DEFAULT 'needs_review',
+    match_reason TEXT,
+    match_confidence REAL,
+    received_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbound_emails_user_id ON inbound_emails(user_id);
+CREATE INDEX IF NOT EXISTS idx_inbound_emails_submission_id ON inbound_emails(submission_id);
+CREATE INDEX IF NOT EXISTS idx_inbound_emails_message_id ON inbound_emails(message_id);
+CREATE INDEX IF NOT EXISTS idx_inbound_emails_in_reply_to ON inbound_emails(in_reply_to);
+CREATE INDEX IF NOT EXISTS idx_inbound_emails_match_status ON inbound_emails(match_status);
+
+-- 12. Edge Intake Queue Table (Cloudflare Email Worker 24/7 Offline Buffer)
+CREATE TABLE IF NOT EXISTS edge_intake_queue (
+    id TEXT PRIMARY KEY,
+    intake_alias TEXT NOT NULL,
+    deal_submission_id INTEGER,
+    message_id TEXT NOT NULL UNIQUE,
+    payload_json TEXT NOT NULL,
+    attachments_r2_json TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    error_message TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    acked_at TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_edge_intake_queue_status ON edge_intake_queue(status);
+CREATE INDEX IF NOT EXISTS idx_edge_intake_queue_created_at ON edge_intake_queue(created_at);

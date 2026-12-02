@@ -30,8 +30,12 @@ import {
   AlertTriangle,
   WifiOff,
   Scale,
+  Inbox,
+  Paperclip,
+  UserPlus,
 } from 'lucide-react';
 import { submissionsApi } from '../api/submissionsApi';
+import { intakeApi, downloadIntakeVCard } from '../api/intakeApi';
 import { apiRequest } from '../api/apiClient';
 import { clientsApi } from '../api/clientsApi';
 import { lettersApi } from '../api/lettersApi';
@@ -263,6 +267,142 @@ export default function ProducerCopilot({ initialClientId = null }) {
   });
   const cameraInputRef = useRef(null);
   const workspaceRef = useRef(null);
+
+  // Universal Email Intake Inbox & Deal Address state
+  const [showIntakeDrawer, setShowIntakeDrawer] = useState(false);
+  const [intakeTab, setIntakeTab] = useState('needs_review'); // 'needs_review' | 'auto_filed'
+  const [intakeInbox, setIntakeInbox] = useState({
+    intake_alias: null,
+    intake_email: null,
+    needs_review_count: 0,
+    needs_review: [],
+    auto_filed: [],
+  });
+  const [loadingIntake, setLoadingIntake] = useState(false);
+  const [intakeAssignTargets, setIntakeAssignTargets] = useState({});
+  const [intakeActionBusyId, setIntakeActionBusyId] = useState(null);
+  const [copiedDealEmail, setCopiedDealEmail] = useState(false);
+  const [copiedInboxEmail, setCopiedInboxEmail] = useState(false);
+  const [expandedEmailArtifacts, setExpandedEmailArtifacts] = useState({});
+
+  const loadIntakeInbox = async () => {
+    setLoadingIntake(true);
+    try {
+      const data = await intakeApi.getInbox();
+      setIntakeInbox(data);
+      setIntakeAssignTargets((prev) => {
+        const next = { ...prev };
+        for (const em of data.needs_review || []) {
+          if (!next[em.id] && em.suggested_submission_ids?.length > 0) {
+            next[em.id] = String(em.suggested_submission_ids[0]);
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      console.warn('Unable to load intake inbox:', err);
+    } finally {
+      setLoadingIntake(false);
+    }
+  };
+
+  useEffect(() => {
+    loadIntakeInbox();
+  }, []);
+
+  const handleCopyText = async (text, setter) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const el = document.createElement('textarea');
+      el.value = text;
+      document.body.appendChild(el);
+      el.select();
+      document.execCommand('copy');
+      document.body.removeChild(el);
+    }
+    setter(true);
+    setTimeout(() => setter(false), 2000);
+  };
+
+  const handleAssignInboundEmail = async (emailItem) => {
+    const targetSubId =
+      intakeAssignTargets[emailItem.id] ||
+      (emailItem.suggested_submission_ids?.[0] ? String(emailItem.suggested_submission_ids[0]) : '') ||
+      (submissions[0]?.id ? String(submissions[0].id) : '');
+    if (!targetSubId) {
+      alert('Please select a target submission first.');
+      return;
+    }
+    setIntakeActionBusyId(emailItem.id);
+    try {
+      const res = await intakeApi.assignEmail(emailItem.id, targetSubId);
+      await loadIntakeInbox();
+      const refreshed = await submissionsApi.getSubmission(Number(targetSubId));
+      setSelectedSub(refreshed);
+      setSubmissions((prev) =>
+        prev.map((s) => (s.id === refreshed.id ? refreshed : s))
+      );
+      if (res.job_id) {
+        setActiveJob({ id: res.job_id, status: 'queued', progress: 10, current_step: 'Extracting inbound email & attachments...' });
+        setReceiptBanner(`Email filed into "${refreshed.title}" — extracting evidence...`);
+      }
+    } catch (err) {
+      alert('Failed to assign email: ' + (err.message || err));
+    } finally {
+      setIntakeActionBusyId(null);
+    }
+  };
+
+  const handleCreateSubmissionFromEmail = async (emailItem) => {
+    setIntakeActionBusyId(emailItem.id);
+    try {
+      const res = await intakeApi.createSubmissionFromEmail(emailItem.id, {});
+      await loadIntakeInbox();
+      await loadInitialData();
+      if (res.submission_id) {
+        const createdSub = await submissionsApi.getSubmission(res.submission_id);
+        setSelectedSub(createdSub);
+        setActiveTab('capture');
+        setShowIntakeDrawer(false);
+        scrollToWorkspace();
+      }
+      if (res.job_id) {
+        setActiveJob({ id: res.job_id, status: 'queued', progress: 10, current_step: 'Extracting new prospect email & attachments...' });
+        setReceiptBanner(`New submission created for ${res.client_name} — extracting evidence...`);
+      }
+    } catch (err) {
+      alert('Failed to create submission from email: ' + (err.message || err));
+    } finally {
+      setIntakeActionBusyId(null);
+    }
+  };
+
+  const handleArchiveInboundEmail = async (emailItem) => {
+    setIntakeActionBusyId(emailItem.id);
+    try {
+      await intakeApi.archiveEmail(emailItem.id);
+      await loadIntakeInbox();
+    } catch (err) {
+      alert('Failed to dismiss email: ' + (err.message || err));
+    } finally {
+      setIntakeActionBusyId(null);
+    }
+  };
+
+  const handleJumpToEmailDeal = async (submissionId) => {
+    if (!submissionId) return;
+    try {
+      const sub = await submissionsApi.getSubmission(submissionId);
+      setSelectedSub(sub);
+      setActiveTab('capture');
+      setShowIntakeDrawer(false);
+      scrollToWorkspace();
+    } catch (err) {
+      console.error('Failed to jump to submission:', err);
+    }
+  };
 
   const scrollToWorkspace = () => {
     setTimeout(() => {
@@ -883,6 +1023,8 @@ export default function ProducerCopilot({ initialClientId = null }) {
         return <FileText size={14} color="#0284C7" />;
       case 'spreadsheet':
         return <FileSpreadsheet size={14} color="#047857" />;
+      case 'email_thread':
+        return <Mail size={14} color="#2563EB" />;
       default:
         return <StickyNote size={14} color="#D97706" />;
     }
@@ -960,6 +1102,50 @@ export default function ProducerCopilot({ initialClientId = null }) {
             <option value="marine">Commercial Marine</option>
             <option value="environmental">Environmental / Pollution</option>
           </select>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowIntakeDrawer(true);
+              loadIntakeInbox();
+            }}
+            className="btn btn-secondary"
+            style={{
+              padding: '8px 14px',
+              borderRadius: '999px',
+              background: '#FFFFFF',
+              borderColor: intakeInbox.needs_review_count > 0 ? '#93C5FD' : '#E2E8F0',
+              color: '#0F172A',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '7px',
+              fontWeight: 600,
+              fontSize: '13px',
+            }}
+            title="Review forwarded & BCC'd emails routed to your TwinCover intake address"
+          >
+            <Inbox size={15} color="#2563EB" />
+            <span>Intake Inbox</span>
+            {intakeInbox.needs_review_count > 0 && (
+              <span
+                style={{
+                  minWidth: '20px',
+                  height: '20px',
+                  padding: '0 6px',
+                  borderRadius: '999px',
+                  background: '#2563EB',
+                  color: '#FFFFFF',
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {intakeInbox.needs_review_count}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -1252,6 +1438,41 @@ export default function ProducerCopilot({ initialClientId = null }) {
                   <h2 style={{ fontSize: '20px', fontWeight: 800, color: '#0F172A', marginTop: '6px' }}>
                     {selectedSub.title}
                   </h2>
+                  {selectedSub.deal_intake_email && (
+                    <div style={{ marginTop: '6px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText(selectedSub.deal_intake_email, setCopiedDealEmail)}
+                        title="Forward or BCC emails directly to this address to force-route into this deal"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '6px',
+                          padding: '3px 10px',
+                          borderRadius: '999px',
+                          background: '#F8FAFC',
+                          border: '1px solid #E2E8F0',
+                          color: '#475569',
+                          fontSize: '11.5px',
+                          fontFamily: 'var(--font-mono)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Mail size={12} color="#2563EB" />
+                        <span>{selectedSub.deal_intake_email}</span>
+                        {copiedDealEmail ? (
+                          <Check size={12} color="#059669" />
+                        ) : (
+                          <Copy size={12} color="#64748B" />
+                        )}
+                      </button>
+                      {copiedDealEmail && (
+                        <span style={{ fontSize: '11px', color: '#059669', fontWeight: 600 }}>
+                          Direct deal address copied
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
@@ -2287,8 +2508,113 @@ export default function ProducerCopilot({ initialClientId = null }) {
                           {/* Inline Photo Thumbnail or Audio Voice Memo Player */}
                           <VaultMediaPreview artifact={art} />
 
+                          {/* Structured Email Thread Card for `email_thread` artifacts */}
+                          {art.artifact_type === 'email_thread' && (() => {
+                            const emailFrom = meta.from_name
+                              ? `${meta.from_name} <${meta.from_address || raw.from_address || ''}>`
+                              : (meta.from_address || raw.from_address || 'Unknown sender');
+                            const emailDate = meta.received_at || raw.received_at || art.captured_at;
+                            const emailSubject = meta.subject || raw.subject || meta.original_filename || '(No Subject)';
+                            const linkedAtts = meta.linked_attachments || raw.linked_attachments || [];
+                            const emailBody = raw.text || raw.raw_body || '';
+                            const isExpanded = Boolean(expandedEmailArtifacts[art.id]);
+
+                            return (
+                              <div
+                                style={{
+                                  marginTop: '8px',
+                                  padding: '10px 12px',
+                                  borderRadius: '8px',
+                                  background: '#FFFFFF',
+                                  border: '1px solid #DBEAFE',
+                                }}
+                              >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' }}>
+                                  <div style={{ fontSize: '12px', color: '#334155', lineHeight: 1.5 }}>
+                                    <div>
+                                      <strong style={{ color: '#0F172A' }}>From:</strong> {emailFrom}
+                                    </div>
+                                    <div>
+                                      <strong style={{ color: '#0F172A' }}>Subject:</strong> {emailSubject}
+                                    </div>
+                                  </div>
+                                  {emailDate && (
+                                    <span style={{ fontSize: '11px', color: '#64748B', whiteSpace: 'nowrap' }}>
+                                      {new Date(emailDate).toLocaleString()}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {linkedAtts.length > 0 && (
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '8px' }}>
+                                    {linkedAtts.map((la, idx) => (
+                                      <span
+                                        key={`${art.id}_att_${idx}`}
+                                        style={{
+                                          display: 'inline-flex',
+                                          alignItems: 'center',
+                                          gap: '4px',
+                                          fontSize: '11px',
+                                          fontWeight: 600,
+                                          color: '#1D4ED8',
+                                          background: '#EFF6FF',
+                                          border: '1px solid #BFDBFE',
+                                          padding: '2px 8px',
+                                          borderRadius: '999px',
+                                        }}
+                                      >
+                                        <Paperclip size={11} />
+                                        {la.filename}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {emailBody && (
+                                  <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px solid #F1F5F9' }}>
+                                    <div
+                                      style={{
+                                        fontSize: '12px',
+                                        color: '#334155',
+                                        whiteSpace: 'pre-wrap',
+                                        lineHeight: 1.5,
+                                        maxHeight: isExpanded ? 'none' : '72px',
+                                        overflow: 'hidden',
+                                      }}
+                                    >
+                                      {emailBody}
+                                    </div>
+                                    {emailBody.length > 180 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedEmailArtifacts((prev) => ({
+                                            ...prev,
+                                            [art.id]: !prev[art.id],
+                                          }))
+                                        }
+                                        style={{
+                                          marginTop: '6px',
+                                          background: 'none',
+                                          border: 'none',
+                                          padding: 0,
+                                          color: '#2563EB',
+                                          fontSize: '11.5px',
+                                          fontWeight: 600,
+                                          cursor: 'pointer',
+                                        }}
+                                      >
+                                        {isExpanded ? 'Collapse email body' : 'Expand full email body'}
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
+
                           {/* Timestamped Segments / Vision Observations */}
-                          {segments.length > 0 && (
+                          {art.artifact_type !== 'email_thread' && segments.length > 0 && (
                             <div
                               style={{
                                 display: 'flex',
@@ -3258,6 +3584,443 @@ export default function ProducerCopilot({ initialClientId = null }) {
                   <span>{copiedCoverEmail ? 'Copied to Clipboard!' : 'Copy Subject & Body'}</span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Slide-Over Drawer: Universal Email Intake Inbox */}
+      {showIntakeDrawer && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.45)',
+            zIndex: 1100,
+            display: 'flex',
+            justifyContent: 'flex-end',
+          }}
+          onClick={() => setShowIntakeDrawer(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '620px',
+              height: '100%',
+              background: '#F8FAFC',
+              borderLeft: '1px solid #E2E8F0',
+              boxShadow: '-12px 0 36px rgba(15, 23, 42, 0.14)',
+              display: 'flex',
+              flexDirection: 'column',
+            }}
+          >
+            {/* Drawer Header */}
+            <div
+              style={{
+                padding: '18px 22px',
+                background: '#FFFFFF',
+                borderBottom: '1px solid #E2E8F0',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <div
+                  style={{
+                    width: '34px',
+                    height: '34px',
+                    borderRadius: '9px',
+                    background: '#EFF6FF',
+                    border: '1px solid #BFDBFE',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: '#2563EB',
+                  }}
+                >
+                  <Inbox size={17} />
+                </div>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 800, color: '#0F172A' }}>
+                    Universal Email Intake Inbox
+                  </h3>
+                  <p style={{ margin: 0, fontSize: '12px', color: '#64748B' }}>
+                    Forward or BCC emails from Gmail, Outlook, or Apple Mail — zero OAuth required.
+                  </p>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <button
+                  type="button"
+                  onClick={loadIntakeInbox}
+                  className="btn btn-secondary btn-sm"
+                  title="Refresh Intake Inbox"
+                  style={{ padding: '6px 8px' }}
+                >
+                  <RefreshCw size={14} className={loadingIntake ? 'spin' : ''} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowIntakeDrawer(false)}
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: '6px' }}
+                >
+                  <X size={17} />
+                </button>
+              </div>
+            </div>
+
+            {/* Personal Intake Address Strip */}
+            {intakeInbox.intake_email && (
+              <div
+                style={{
+                  padding: '12px 22px',
+                  background: '#FFFFFF',
+                  borderBottom: '1px solid #E2E8F0',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '10px',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ fontSize: '12px', color: '#475569' }}>
+                  <span style={{ fontWeight: 600, color: '#0F172A', marginRight: '6px' }}>Your Address:</span>
+                  <code style={{ fontFamily: 'var(--font-mono)', fontSize: '12px', color: '#2563EB', fontWeight: 700 }}>
+                    {intakeInbox.intake_email}
+                  </code>
+                </div>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyText(intakeInbox.intake_email, setCopiedInboxEmail)}
+                    className="btn btn-secondary btn-sm"
+                    style={{ fontSize: '11.5px', padding: '4px 9px' }}
+                  >
+                    {copiedInboxEmail ? <Check size={12} color="#059669" /> : <Copy size={12} />}
+                    <span>{copiedInboxEmail ? 'Copied' : 'Copy'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadIntakeVCard(intakeInbox.intake_email)}
+                    className="btn btn-primary btn-sm"
+                    style={{ fontSize: '11.5px', padding: '4px 9px' }}
+                  >
+                    <UserPlus size={12} />
+                    <span>Save .vcf</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Drawer Tabs */}
+            <div
+              style={{
+                display: 'flex',
+                gap: '8px',
+                padding: '12px 22px 0 22px',
+                background: '#FFFFFF',
+                borderBottom: '1px solid #E2E8F0',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setIntakeTab('needs_review')}
+                style={{
+                  padding: '8px 14px',
+                  fontSize: '13px',
+                  fontWeight: 700,
+                  border: 'none',
+                  borderBottom: intakeTab === 'needs_review' ? '2px solid #2563EB' : '2px solid transparent',
+                  background: 'transparent',
+                  color: intakeTab === 'needs_review' ? '#2563EB' : '#64748B',
+                  cursor: 'pointer',
+                }}
+              >
+                Needs Review ({intakeInbox.needs_review?.length || 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setIntakeTab('auto_filed')}
+                style={{
+                  padding: '8px 14px',
+                  fontSize: '13px',
+                  fontWeight: 700,
+                  border: 'none',
+                  borderBottom: intakeTab === 'auto_filed' ? '2px solid #2563EB' : '2px solid transparent',
+                  background: 'transparent',
+                  color: intakeTab === 'auto_filed' ? '#2563EB' : '#64748B',
+                  cursor: 'pointer',
+                }}
+              >
+                Auto-Filed Emails ({intakeInbox.auto_filed?.length || 0})
+              </button>
+            </div>
+
+            {/* Drawer Body */}
+            <div style={{ flex: 1, overflowY: 'auto', padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {intakeTab === 'needs_review' ? (
+                (intakeInbox.needs_review || []).length === 0 ? (
+                  <div
+                    style={{
+                      padding: '36px 20px',
+                      textAlign: 'center',
+                      background: '#FFFFFF',
+                      borderRadius: '12px',
+                      border: '1px solid #E2E8F0',
+                      color: '#64748B',
+                    }}
+                  >
+                    <CheckCircle2 size={28} color="#059669" style={{ margin: '0 auto 8px auto' }} />
+                    <div style={{ fontSize: '14px', fontWeight: 700, color: '#0F172A' }}>
+                      Inbox Zero — No Unmatched Emails
+                    </div>
+                    <p style={{ fontSize: '12.5px', marginTop: '4px' }}>
+                      Forward or BCC any client or underwriter email to your TwinCover address and it will appear here if it needs manual deal assignment.
+                    </p>
+                  </div>
+                ) : (
+                  (intakeInbox.needs_review || []).map((em) => {
+                    const topSuggestionId = em.suggested_submission_ids?.[0]
+                      ? String(em.suggested_submission_ids[0])
+                      : '';
+                    const selectedTarget =
+                      intakeAssignTargets[em.id] ?? topSuggestionId ?? (submissions[0]?.id ? String(submissions[0].id) : '');
+                    const isBusy = intakeActionBusyId === em.id;
+
+                    return (
+                      <div
+                        key={em.id}
+                        style={{
+                          padding: '16px',
+                          borderRadius: '12px',
+                          background: '#FFFFFF',
+                          border: '1px solid #E2E8F0',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                          <div>
+                            <div style={{ fontSize: '14px', fontWeight: 700, color: '#0F172A' }}>
+                              {em.subject || '(No Subject)'}
+                            </div>
+                            <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>
+                              <strong>From:</strong> {em.from_name ? `${em.from_name} <${em.from_address}>` : em.from_address}
+                            </div>
+                          </div>
+                          <span style={{ fontSize: '11px', color: '#64748B', whiteSpace: 'nowrap' }}>
+                            {em.received_at ? new Date(em.received_at).toLocaleString() : ''}
+                          </span>
+                        </div>
+
+                        {em.snippet && (
+                          <p
+                            style={{
+                              fontSize: '12.5px',
+                              color: '#334155',
+                              margin: '8px 0',
+                              lineHeight: 1.45,
+                              background: '#F8FAFC',
+                              padding: '8px 10px',
+                              borderRadius: '8px',
+                              border: '1px solid #F1F5F9',
+                            }}
+                          >
+                            {em.snippet}
+                          </p>
+                        )}
+
+                        {em.attachments_meta?.length > 0 && (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '10px' }}>
+                            {em.attachments_meta.map((att, idx) => (
+                              <span
+                                key={`${em.id}_att_${idx}`}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  fontSize: '11px',
+                                  fontWeight: 600,
+                                  color: '#1D4ED8',
+                                  background: '#EFF6FF',
+                                  border: '1px solid #BFDBFE',
+                                  padding: '2px 8px',
+                                  borderRadius: '999px',
+                                }}
+                              >
+                                <Paperclip size={11} />
+                                {att.filename}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {em.suggested_submissions?.length > 0 && (
+                          <div style={{ fontSize: '11.5px', color: '#047857', marginBottom: '8px', fontWeight: 600 }}>
+                            Suggested match: {em.suggested_submissions[0].client_name} — {em.suggested_submissions[0].reason}
+                          </div>
+                        )}
+
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '8px',
+                            flexWrap: 'wrap',
+                            paddingTop: '10px',
+                            borderTop: '1px solid #F1F5F9',
+                          }}
+                        >
+                          <select
+                            value={selectedTarget}
+                            onChange={(e) =>
+                              setIntakeAssignTargets((prev) => ({ ...prev, [em.id]: e.target.value }))
+                            }
+                            disabled={isBusy}
+                            className="form-select"
+                            style={{ flex: 1, minWidth: '180px', fontSize: '12px', padding: '6px 8px' }}
+                          >
+                            <option value="">Select deal to assign...</option>
+                            {submissions.map((sub) => (
+                              <option key={sub.id} value={String(sub.id)}>
+                                {sub.client_name ? `${sub.client_name} — ` : ''}{sub.title}
+                              </option>
+                            ))}
+                          </select>
+
+                          <button
+                            type="button"
+                            disabled={isBusy || !selectedTarget}
+                            onClick={() => handleAssignInboundEmail(em)}
+                            className="btn btn-primary btn-sm"
+                            style={{ fontSize: '12px' }}
+                          >
+                            Assign to Deal
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleCreateSubmissionFromEmail(em)}
+                            className="btn btn-secondary btn-sm"
+                            style={{ fontSize: '12px', borderColor: '#BFDBFE', color: '#1D4ED8' }}
+                          >
+                            + New Submission
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleArchiveInboundEmail(em)}
+                            className="btn btn-ghost btn-sm"
+                            style={{ fontSize: '12px', color: '#64748B' }}
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )
+              ) : (intakeInbox.auto_filed || []).length === 0 ? (
+                <div
+                  style={{
+                    padding: '36px 20px',
+                    textAlign: 'center',
+                    background: '#FFFFFF',
+                    borderRadius: '12px',
+                    border: '1px solid #E2E8F0',
+                    color: '#64748B',
+                  }}
+                >
+                  <Mail size={28} color="#94A3B8" style={{ margin: '0 auto 8px auto' }} />
+                  <div style={{ fontSize: '14px', fontWeight: 700, color: '#0F172A' }}>
+                    No Auto-Filed Emails Yet
+                  </div>
+                  <p style={{ fontSize: '12.5px', marginTop: '4px' }}>
+                    Emails matched by deal tag, reply thread, corporate domain, or policy number will be archived automatically here.
+                  </p>
+                </div>
+              ) : (
+                (intakeInbox.auto_filed || []).map((em) => (
+                  <div
+                    key={em.id}
+                    style={{
+                      padding: '14px 16px',
+                      borderRadius: '12px',
+                      background: '#FFFFFF',
+                      border: '1px solid #E2E8F0',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                      <div>
+                        <div style={{ fontSize: '13.5px', fontWeight: 700, color: '#0F172A' }}>
+                          {em.subject || '(No Subject)'}
+                        </div>
+                        <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>
+                          {em.from_name ? `${em.from_name} <${em.from_address}>` : em.from_address}
+                        </div>
+                      </div>
+                      <span
+                        style={{
+                          fontSize: '10.5px',
+                          fontWeight: 700,
+                          padding: '2px 8px',
+                          borderRadius: '999px',
+                          background: '#ECFDF5',
+                          color: '#047857',
+                          border: '1px solid #A7F3D0',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {em.match_status === 'auto_matched' ? 'Auto-Matched' : 'Assigned'}
+                      </span>
+                    </div>
+
+                    {em.match_reason && (
+                      <div style={{ fontSize: '11.5px', color: '#64748B', marginTop: '6px' }}>
+                        {em.match_reason}
+                      </div>
+                    )}
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        marginTop: '10px',
+                        paddingTop: '8px',
+                        borderTop: '1px solid #F1F5F9',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ fontSize: '12px', color: '#334155', fontWeight: 600 }}>
+                        {em.client_name ? `${em.client_name} • ` : ''}{em.submission_title || `Submission #${em.submission_id}`}
+                        {em.attachment_count > 0 && (
+                          <span style={{ marginLeft: '8px', color: '#2563EB', fontWeight: 600 }}>
+                            ({em.attachment_count} attachment{em.attachment_count === 1 ? '' : 's'})
+                          </span>
+                        )}
+                      </div>
+
+                      {em.submission_id && (
+                        <button
+                          type="button"
+                          onClick={() => handleJumpToEmailDeal(em.submission_id)}
+                          className="btn btn-secondary btn-sm"
+                          style={{ fontSize: '11.5px', padding: '4px 10px', color: '#2563EB', borderColor: '#BFDBFE' }}
+                        >
+                          <span>Open Evidence Vault</span>
+                          <ExternalLink size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

@@ -18,6 +18,7 @@ __pycache__/
 *.db*
 !test_*.db
 test_twincover.db
+test_email_intake.db
 twincover.db*
 .pytest_cache/
 .env

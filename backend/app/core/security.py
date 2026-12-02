@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import re
 import secrets
 from typing import Optional
 import bcrypt
@@ -13,6 +14,49 @@ from app.models.entities import User
 from app.schemas.schemas import TokenData
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login")
+_ALIAS_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+RESERVED_INTAKE_ALIASES = frozenset({
+    "support",
+    "privacy",
+    "legal",
+    "admin",
+    "info",
+    "hello",
+    "noreply",
+    "billing",
+    "security",
+    "postmaster",
+    "broker",
+    "kevin",
+})
+
+
+def generate_unique_intake_alias(email: str, db: Session) -> str:
+    """Generate a URL-safe, collision-free intake_alias derived from email prefix + 4 random alnum chars."""
+    prefix_raw = (email or "producer").split("@")[0].lower()
+    prefix = re.sub(r"[^a-z0-9]+", "-", prefix_raw).strip("-")[:20] or "producer"
+    if prefix in RESERVED_INTAKE_ALIASES:
+        prefix = "producer"
+    for _ in range(32):
+        suffix = "".join(secrets.choice(_ALIAS_ALPHABET) for _ in range(4))
+        candidate = f"{prefix}-{suffix}"
+        if candidate in RESERVED_INTAKE_ALIASES:
+            continue
+        if not db.query(User).filter(User.intake_alias == candidate).first():
+            return candidate
+    return f"{prefix}-{secrets.token_hex(4)}"
+
+
+def format_intake_email(intake_alias: Optional[str]) -> Optional[str]:
+    if not intake_alias:
+        return None
+    return f"{intake_alias}@{settings.INTAKE_EMAIL_DOMAIN}"
+
+
+def format_deal_intake_email(intake_alias: Optional[str], submission_id: int) -> Optional[str]:
+    if not intake_alias:
+        return None
+    return f"{intake_alias}+deal-{submission_id}@{settings.INTAKE_EMAIL_DOMAIN}"
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -69,8 +113,13 @@ def get_current_user(
             hashed_password=get_password_hash(secrets.token_urlsafe(32)),
             full_name=token_data.email.split("@")[0].title(),
             agency_name="TwinCover Commercial Advisors",
+            intake_alias=generate_unique_intake_alias(token_data.email, db),
         )
         db.add(user)
+        db.commit()
+        db.refresh(user)
+    elif not user.intake_alias:
+        user.intake_alias = generate_unique_intake_alias(user.email, db)
         db.commit()
         db.refresh(user)
     return user

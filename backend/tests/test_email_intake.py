@@ -1,0 +1,340 @@
+import base64
+import os
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import settings
+from app.core.database import Base, get_db
+from app.models.entities import EvidenceArtifact, SubmissionJob
+from app.services.ollama_client import ollama_client
+from main import app
+
+TEST_DB_URL = "sqlite:///./test_email_intake.db"
+test_engine = create_engine(TEST_DB_URL, connect_args={"check_same_thread": False})
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+
+
+def override_get_db():
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@pytest.fixture(scope="module")
+def client():
+    prev_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_get_db
+    Base.metadata.drop_all(bind=test_engine)
+    Base.metadata.create_all(bind=test_engine)
+
+    # Stub Ollama network calls so unit tests exercise deterministic fallback quickly
+    orig_generate = ollama_client.generate
+    orig_embed = ollama_client.get_embedding
+
+    async def _fast_generate(*args, **kwargs):
+        return None
+
+    async def _fast_embed(*args, **kwargs):
+        return None
+
+    ollama_client.generate = _fast_generate
+    ollama_client.get_embedding = _fast_embed
+    try:
+        with TestClient(app) as tc:
+            yield tc
+    finally:
+        ollama_client.generate = orig_generate
+        ollama_client.get_embedding = orig_embed
+        if prev_override is not None:
+            app.dependency_overrides[get_db] = prev_override
+        else:
+            app.dependency_overrides.pop(get_db, None)
+
+
+def _register_broker_and_deal(client: TestClient, suffix: str):
+    email = f"producer_{suffix}@northstarbrokerage.ca"
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": email,
+            "password": "TwinCover2026!",
+            "full_name": f"Producer {suffix}",
+            "agency_name": "Northstar Commercial Advisors",
+        },
+    )
+    assert reg.status_code == 201
+    data = reg.json()
+    token = data["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    user = data["user"]
+    assert user["intake_alias"]
+    assert settings.INTAKE_EMAIL_DOMAIN == "twincover.com"
+    assert user["intake_email"] == f"{user['intake_alias']}@twincover.com"
+
+    # Verify GET /api/auth/me exposes intake_email
+    me = client.get("/api/auth/me", headers=headers)
+    assert me.status_code == 200
+    assert me.json()["intake_email"] == f"{user['intake_alias']}@twincover.com"
+
+    # Create a commercial client + submission
+    c_resp = client.post(
+        "/api/clients/",
+        json={
+            "name": f"Cascade Cold Storage {suffix}",
+            "account_number": f"CCS-{suffix}",
+            "primary_contact": "Jordan Reid",
+            "email": f"jreid@cascadecold-{suffix}.ca",
+        },
+        headers=headers,
+    )
+    assert c_resp.status_code == 201
+    client_obj = c_resp.json()
+
+    sub_resp = client.post(
+        "/api/submissions/",
+        json={
+            "client_id": client_obj["id"],
+            "title": f"Cascade Cold Storage {suffix} — Property & CGL",
+            "specialty_line": "general_commercial",
+        },
+        headers=headers,
+    )
+    assert sub_resp.status_code == 201
+    sub = sub_resp.json()
+    assert sub["deal_intake_email"] == f"{user['intake_alias']}+deal-{sub['id']}@twincover.com"
+
+    return user, headers, client_obj, sub
+
+
+def test_reserved_alias_protection_and_apex_domain(client: TestClient):
+    from app.core.security import RESERVED_INTAKE_ALIASES
+
+    for reserved_prefix in ("kevin", "admin", "support", "broker"):
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "email": f"{reserved_prefix}@agency-reserved-test.ca",
+                "password": "TwinCover2026!",
+                "full_name": f"Test {reserved_prefix}",
+                "agency_name": "Reserved Check Brokerage",
+            },
+        )
+        assert reg.status_code == 201
+        user = reg.json()["user"]
+        alias = user["intake_alias"]
+        assert alias not in RESERVED_INTAKE_ALIASES
+        assert not alias.startswith(f"{reserved_prefix}-")
+        assert alias.startswith("producer-")
+        assert user["intake_email"] == f"{alias}@twincover.com"
+
+
+def test_webhook_secret_enforcement_and_deduplication(client: TestClient):
+    user, headers, _client_obj, sub = _register_broker_and_deal(client, "sec1")
+    sample_pdf_b64 = base64.b64encode(b"%PDF-1.4 Test Schedule of Values $5,000,000 CAD").decode("ascii")
+
+    payload = {
+        "intake_alias": user["intake_alias"],
+        "deal_submission_id": sub["id"],
+        "message_id": "<msg-dedup-001@cascadecold.ca>",
+        "from_address": "jreid@cascadecold-sec1.ca",
+        "from_name": "Jordan Reid",
+        "to_addresses": [sub["deal_intake_email"]],
+        "cc_addresses": [],
+        "subject": "Updated SOV & Sprinkler Certificate",
+        "body_text": "Hi Producer,\n\nAttached is our updated $5M SOV and sprinkler cert.\n\n--\nSent from my iPhone",
+        "attachments": [
+            {
+                "filename": "Cascade_SOV_2026.pdf",
+                "content_type": "application/pdf",
+                "size": 45,
+                "content_base64": sample_pdf_b64,
+            }
+        ],
+    }
+
+    # 1. Missing/invalid secret must return 401
+    bad_resp = client.post("/api/intake/webhook", json=payload, headers={"X-TwinCover-Intake-Secret": "wrong-secret"})
+    assert bad_resp.status_code == 401
+
+    no_secret_resp = client.post("/api/intake/webhook", json=payload)
+    assert no_secret_resp.status_code == 401
+
+    # 2. Valid secret succeeds and auto-matches via +deal-{id}
+    ok_resp = client.post(
+        "/api/intake/webhook",
+        json=payload,
+        headers={"X-TwinCover-Intake-Secret": settings.INTAKE_WEBHOOK_SECRET},
+    )
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["duplicate"] is False
+    assert body["email"]["match_status"] == "auto_matched"
+    assert body["email"]["submission_id"] == sub["id"]
+    assert body["email"]["match_confidence"] == 1.0
+    assert body["job_id"] is not None
+    # Cleaned body strips signature footer
+    assert "Sent from my iPhone" not in body["email"]["cleaned_body_text"]
+
+    # 3. Duplicate Message-ID returns duplicate=True and creates no new records
+    dup_resp = client.post(
+        "/api/intake/webhook",
+        json=payload,
+        headers={"X-TwinCover-Intake-Secret": settings.INTAKE_WEBHOOK_SECRET},
+    )
+    assert dup_resp.status_code == 200
+    assert dup_resp.json()["duplicate"] is True
+    assert dup_resp.json()["job_id"] is None
+
+
+def test_auto_matching_reply_thread_domain_and_needs_review(client: TestClient):
+    user, headers, client_obj, sub = _register_broker_and_deal(client, "match2")
+    secret_headers = {"X-TwinCover-Intake-Secret": settings.INTAKE_WEBHOOK_SECRET}
+
+    # 1. Seed initial email matched by corporate domain (different employee at same corporate domain)
+    domain_payload = {
+        "intake_alias": user["intake_alias"],
+        "message_id": "<msg-domain-001@cascadecold-match2.ca>",
+        "from_address": "cfo@cascadecold-match2.ca",
+        "from_name": "Alex CFO",
+        "to_addresses": [user["intake_email"]],
+        "subject": "Loss Run Confirmation",
+        "body_text": "We have been 5-year claims-free with zero losses.",
+        "attachments": [],
+    }
+    resp1 = client.post("/api/intake/webhook", json=domain_payload, headers=secret_headers)
+    assert resp1.status_code == 200
+    assert resp1.json()["email"]["match_status"] == "auto_matched"
+    assert resp1.json()["email"]["submission_id"] == sub["id"]
+
+    # 2. Reply from an unrelated Gmail address referencing In-Reply-To -> matches same deal via thread
+    reply_payload = {
+        "intake_alias": user["intake_alias"],
+        "message_id": "<msg-reply-002@gmail.com>",
+        "in_reply_to": "<msg-domain-001@cascadecold-match2.ca>",
+        "from_address": "contractor.helper@gmail.com",
+        "from_name": "Site Engineer",
+        "to_addresses": [user["intake_email"]],
+        "subject": "Re: Loss Run Confirmation",
+        "body_text": "Also confirming 200A electrical service and wet-pipe sprinkler riser.",
+        "attachments": [],
+    }
+    resp2 = client.post("/api/intake/webhook", json=reply_payload, headers=secret_headers)
+    assert resp2.status_code == 200
+    assert resp2.json()["email"]["match_status"] == "auto_matched"
+    assert resp2.json()["email"]["submission_id"] == sub["id"]
+    assert "reply thread" in (resp2.json()["email"]["match_reason"] or "").lower()
+
+    # 3. Unknown prospect from Gmail -> routes to needs_review
+    unknown_payload = {
+        "intake_alias": user["intake_alias"],
+        "message_id": "<msg-unknown-003@gmail.com>",
+        "from_address": "newprospect99@gmail.com",
+        "from_name": "Sam Prospect",
+        "to_addresses": [user["intake_email"]],
+        "subject": "Need commercial quote for our bakery",
+        "body_text": "Looking for $2M CGL and $500k contents coverage.",
+        "attachments": [],
+    }
+    resp3 = client.post("/api/intake/webhook", json=unknown_payload, headers=secret_headers)
+    assert resp3.status_code == 200
+    assert resp3.json()["email"]["match_status"] == "needs_review"
+    assert resp3.json()["email"]["submission_id"] is None
+
+    # Verify Intake Inbox lists the needs_review email and the 2 auto_filed emails
+    inbox = client.get("/api/intake/inbox", headers=headers)
+    assert inbox.status_code == 200
+    inbox_data = inbox.json()
+    assert inbox_data["needs_review_count"] == 1
+    assert len(inbox_data["auto_filed"]) == 2
+
+
+def test_manual_assign_create_submission_and_archive(client: TestClient):
+    user, headers, _client_obj, sub = _register_broker_and_deal(client, "assign3")
+    secret_headers = {"X-TwinCover-Intake-Secret": settings.INTAKE_WEBHOOK_SECRET}
+    pdf_b64 = base64.b64encode(b"%PDF-1.4 Commercial Bakery Loss Runs 2026").decode("ascii")
+
+    # Send 3 unmatched emails
+    def _send_unmatched(msg_id, from_addr, subject, with_pdf=True):
+        payload = {
+            "intake_alias": user["intake_alias"],
+            "message_id": msg_id,
+            "from_address": from_addr,
+            "from_name": "Prospect Contact",
+            "to_addresses": [user["intake_email"]],
+            "subject": subject,
+            "body_text": "Please find attached our current policy declarations and loss runs.",
+            "attachments": (
+                [
+                    {
+                        "filename": "Loss_Runs_2026.pdf",
+                        "content_type": "application/pdf",
+                        "size": 38,
+                        "content_base64": pdf_b64,
+                    }
+                ]
+                if with_pdf
+                else []
+            ),
+        }
+        r = client.post("/api/intake/webhook", json=payload, headers=secret_headers)
+        assert r.status_code == 200
+        assert r.json()["email"]["match_status"] == "needs_review"
+        return r.json()["email"]["id"]
+
+    em_assign_id = _send_unmatched("<msg-manual-1@unknown.io>", "owner@unknown-one.io", "Assign Me Deal")
+    em_create_id = _send_unmatched("<msg-manual-2@northbakery.ca>", "maya@northbakery.ca", "North Bakery Commercial Quote")
+    em_archive_id = _send_unmatched("<msg-manual-3@newsletter.io>", "promo@newsletter.io", "Weekly Marketing Blast", with_pdf=False)
+
+    # 1. Manual Assign -> archives email_thread + PDF into evidence_artifacts and enqueues job
+    assign_resp = client.post(
+        f"/api/intake/{em_assign_id}/assign",
+        json={"submission_id": sub["id"], "run_sync": False},
+        headers=headers,
+    )
+    assert assign_resp.status_code == 200
+    assign_data = assign_resp.json()
+    assert assign_data["status"] == "assigned"
+    assert assign_data["job_id"] is not None
+    assert len(assign_data["artifact_ids"]) == 2
+
+    db = TestingSessionLocal()
+    try:
+        arts = (
+            db.query(EvidenceArtifact)
+            .filter(EvidenceArtifact.id.in_(assign_data["artifact_ids"]))
+            .all()
+        )
+        art_types = {a.artifact_type for a in arts}
+        assert "email_thread" in art_types
+        assert "pdf" in art_types
+        job = db.query(SubmissionJob).filter(SubmissionJob.id == assign_data["job_id"]).first()
+        assert job is not None
+        assert job.submission_id == sub["id"]
+    finally:
+        db.close()
+
+    # 2. + New Submission -> creates Client + Submission, archives email_thread + PDF, enqueues job
+    create_resp = client.post(
+        f"/api/intake/{em_create_id}/create-submission",
+        json={"specialty_line": "general_commercial", "run_sync": False},
+        headers=headers,
+    )
+    assert create_resp.status_code == 201
+    create_data = create_resp.json()
+    assert create_data["client_name"] == "Northbakery"
+    assert create_data["submission_id"] is not None
+    assert create_data["job_id"] is not None
+    assert len(create_data["artifact_ids"]) == 2
+
+    # 3. Archive -> dismisses unwanted email from needs_review
+    arch_resp = client.post(f"/api/intake/{em_archive_id}/archive", headers=headers)
+    assert arch_resp.status_code == 200
+    assert arch_resp.json()["status"] == "archived"
+
+    inbox_after = client.get("/api/intake/inbox", headers=headers).json()
+    assert inbox_after["needs_review_count"] == 0
+    assert len(inbox_after["auto_filed"]) == 2

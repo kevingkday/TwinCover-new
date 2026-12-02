@@ -42,6 +42,12 @@ class Settings(BaseSettings):
     CHROMA_PERSIST_DIRECTORY: str = "./chroma_data"
     UPLOAD_DIR: str = "./uploads"
     EVIDENCE_VAULT_DIR: str = "./uploads/evidence_vault"
+    INTAKE_STAGING_DIR: str = "./uploads/intake_staging"
+
+    # Universal Email Intake (Cloudflare Email Worker -> Sovereign Node)
+    INTAKE_EMAIL_DOMAIN: str = "twincover.com"
+    INTAKE_WEBHOOK_SECRET: str = "twincover-intake-webhook-secret-change-in-prod-2026"
+    EDGE_INTAKE_QUEUE_URL: Optional[str] = None
 
     # CORS
     CORS_ORIGINS: List[str] = [
@@ -67,4 +73,5 @@ settings = Settings()
 # Ensure directories exist
 os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
 os.makedirs(settings.EVIDENCE_VAULT_DIR, exist_ok=True)
+os.makedirs(settings.INTAKE_STAGING_DIR, exist_ok=True)
 os.makedirs(settings.CHROMA_PERSIST_DIRECTORY, exist_ok=True)

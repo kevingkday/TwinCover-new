@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import Base, engine, SessionLocal
-from app.core.security import get_password_hash
+from app.core.security import get_password_hash, generate_unique_intake_alias
 from app.models.entities import (
     User,
     Client,
@@ -17,6 +17,7 @@ from app.models.entities import (
     EvidenceArtifact,
     MarketPlacement,
     SubmissionJob,
+    InboundEmail,
 )
 
 logger = logging.getLogger(__name__)
@@ -145,6 +146,24 @@ def init_db():
                 db.execute(text("ALTER TABLE policies ADD COLUMN classification_engine VARCHAR(100)"))
             db.commit()
 
+        # Ensure intake_alias column exists on existing SQLite users table and backfill
+        user_cols = [
+            row[1] for row in db.execute(text("PRAGMA table_info(users)")).fetchall()
+        ]
+        if user_cols and "intake_alias" not in user_cols:
+            db.execute(text("ALTER TABLE users ADD COLUMN intake_alias VARCHAR(100)"))
+            db.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_intake_alias ON users(intake_alias)"))
+            db.commit()
+
+        users_missing_alias = db.query(User).filter(
+            (User.intake_alias.is_(None)) | (User.intake_alias == "")
+        ).all()
+        if users_missing_alias:
+            for u in users_missing_alias:
+                u.intake_alias = generate_unique_intake_alias(u.email, db)
+            db.commit()
+            logger.info(f"Backfilled intake_alias for {len(users_missing_alias)} existing user(s).")
+
         # 1. Seed Templates
         if db.query(LetterTemplate).count() == 0:
             templates = [
@@ -202,16 +221,24 @@ def init_db():
                 email=demo_email,
                 hashed_password=get_password_hash("TwinCover2026!"),
                 full_name="Morgan Mercer, Senior Principal",
-                agency_name="Apex Commercial Brokerage Partners"
+                agency_name="Apex Commercial Brokerage Partners",
+                intake_alias=generate_unique_intake_alias(demo_email, db),
             )
             db.add(demo_user)
             db.commit()
             db.refresh(demo_user)
             logger.info(f"Demo broker user seeded: {demo_email}")
-        elif demo_user.full_name == "Kevin Day, Senior Principal":
-            demo_user.full_name = "Morgan Mercer, Senior Principal"
-            db.commit()
-            db.refresh(demo_user)
+        else:
+            changed = False
+            if demo_user.full_name == "Kevin Day, Senior Principal":
+                demo_user.full_name = "Morgan Mercer, Senior Principal"
+                changed = True
+            if not demo_user.intake_alias:
+                demo_user.intake_alias = generate_unique_intake_alias(demo_user.email, db)
+                changed = True
+            if changed:
+                db.commit()
+                db.refresh(demo_user)
 
         # 3. Seed Demo Clients if none exist
         demo_client = db.query(Client).filter(Client.user_id == demo_user.id).first()

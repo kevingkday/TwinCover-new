@@ -1,7 +1,9 @@
 import json
 from datetime import datetime
 from typing import Optional, List, Dict, Any, Union
-from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
+from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator, model_validator
+
+from app.core.config import settings
 
 
 # ==========================================
@@ -45,8 +47,16 @@ class GoogleAuthRequest(BaseModel):
 
 class UserResponse(UserBase):
     id: int
+    intake_alias: Optional[str] = None
+    intake_email: Optional[str] = None
     created_at: datetime
     model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="after")
+    def populate_intake_email(self):
+        if not self.intake_email and self.intake_alias:
+            self.intake_email = f"{self.intake_alias}@{settings.INTAKE_EMAIL_DOMAIN}"
+        return self
 
 
 class Token(BaseModel):
@@ -490,6 +500,8 @@ class SubmissionResponse(BaseModel):
     updated_at: datetime
     artifact_count: int = 0
     placement_count: int = 0
+    intake_email: Optional[str] = None
+    deal_intake_email: Optional[str] = None
     evidence_artifacts: List[EvidenceArtifactResponse] = []
     market_placements: List[MarketPlacementResponse] = []
     latest_job: Optional[SubmissionJobResponse] = None
@@ -519,3 +531,88 @@ class SubmissionResponse(BaseModel):
             except Exception:
                 return []
         return v or []
+
+
+# ==========================================
+# Universal Email Intake Schemas
+# ==========================================
+
+class IntakeWebhookAttachment(BaseModel):
+    filename: str
+    content_type: Optional[str] = "application/octet-stream"
+    size: int = 0
+    content_base64: Optional[str] = None
+
+
+class IntakeWebhookPayload(BaseModel):
+    intake_alias: str
+    deal_submission_id: Optional[int] = None
+    message_id: str
+    in_reply_to: Optional[str] = None
+    references: Optional[List[str]] = None
+    from_address: str
+    from_name: Optional[str] = None
+    to_addresses: List[str] = []
+    cc_addresses: List[str] = []
+    subject: str = ""
+    body_text: str = ""
+    received_at: Optional[datetime] = None
+    attachments: List[IntakeWebhookAttachment] = []
+
+
+class SuggestedSubmissionItem(BaseModel):
+    submission_id: int
+    title: str
+    client_name: str
+    score: float
+    reason: str
+
+
+class InboundEmailResponse(BaseModel):
+    id: int
+    user_id: int
+    submission_id: Optional[int] = None
+    submission_title: Optional[str] = None
+    client_id: Optional[int] = None
+    client_name: Optional[str] = None
+    message_id: str
+    in_reply_to: Optional[str] = None
+    from_address: str
+    from_name: Optional[str] = None
+    to_addresses: List[str] = []
+    cc_addresses: List[str] = []
+    subject: str
+    body_text: Optional[str] = None
+    cleaned_body_text: Optional[str] = None
+    snippet: str = ""
+    attachments_meta: List[Dict[str, Any]] = []
+    attachment_count: int = 0
+    match_status: str
+    match_reason: Optional[str] = None
+    match_confidence: Optional[float] = None
+    suggested_submission_ids: List[int] = []
+    suggested_submissions: List[SuggestedSubmissionItem] = []
+    received_at: datetime
+    created_at: datetime
+
+
+class IntakeInboxResponse(BaseModel):
+    intake_alias: Optional[str] = None
+    intake_email: Optional[str] = None
+    needs_review_count: int = 0
+    needs_review: List[InboundEmailResponse] = []
+    auto_filed: List[InboundEmailResponse] = []
+
+
+class IntakeAssignRequest(BaseModel):
+    submission_id: int
+    run_sync: bool = False
+
+
+class IntakeCreateSubmissionRequest(BaseModel):
+    client_name: Optional[str] = None
+    contact_name: Optional[str] = None
+    contact_email: Optional[str] = None
+    title: Optional[str] = None
+    specialty_line: str = "general_commercial"
+    run_sync: bool = False

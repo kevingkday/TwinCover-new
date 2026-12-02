@@ -1,0 +1,30 @@
+name = "twincover-email-intake"
+main = "src/index.js"
+compatibility_date = "2026-12-02"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
+[vars]
+SOVEREIGN_API_URL = "https://api.twincover.com"
+INTAKE_EMAIL_DOMAIN = "twincover.com"
+
+# Set via: wrangler secret put INTAKE_WEBHOOK_SECRET
+# Optional Cloudflare Access Service Token secrets if api.twincover.com is behind Zero Trust:
+# wrangler secret put CF_ACCESS_CLIENT_ID
+# wrangler secret put CF_ACCESS_CLIENT_SECRET
+
+[[d1_databases]]
+binding = "DB"
+database_name = "twincover-db"
+database_id = "682572ac-367e-41fd-b367-ca6c40a3e73f"
+
+[[r2_buckets]]
+binding = "INTAKE_BUFFER_R2"
+bucket_name = "twincover-intake-buffer"

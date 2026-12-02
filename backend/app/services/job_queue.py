@@ -11,6 +11,7 @@ from app.core.database import SessionLocal
 from app.models.entities import Submission, EvidenceArtifact, SubmissionJob, Client, MarketPlacement
 from app.services.multimodal_extractor import multimodal_extractor
 from app.services.quote_diff_engine import quote_diff_engine
+from app.services.rag_service import rag_service
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +208,26 @@ class SubmissionJobQueue:
                     )
                     art.raw_text_or_transcript = json.dumps(extracted_raw)
                     db.commit()
+
+                # Index email threads and email-linked attachments into client's isolated ChromaDB collection
+                if job.job_type == "email_intake_extraction" or art.artifact_type == "email_thread" or meta.get("inbound_email_id"):
+                    try:
+                        parsed_raw = json.loads(art.raw_text_or_transcript or "{}")
+                        index_text = str(parsed_raw.get("text") or "").strip()
+                        if index_text:
+                            await rag_service.index_artifact(
+                                client_id=submission.client_id,
+                                artifact_id=art.id,
+                                filename=orig_name,
+                                raw_text=index_text,
+                                section_title=(
+                                    f"Email: {meta.get('subject', orig_name)}"
+                                    if art.artifact_type == "email_thread"
+                                    else f"Email Attachment: {orig_name}"
+                                ),
+                            )
+                    except Exception as rag_exc:
+                        logger.warning(f"ChromaDB indexing skipped for art_{art.id}: {rag_exc}")
 
             # Step 2: Synthesize source-cited risk profile, narrative, checklist, and follow-up
             job.current_step = "Synthesizing source-cited risk profile & underwriter narrative (qwen2.5vl:7b)..."

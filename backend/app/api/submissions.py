@@ -21,7 +21,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import (
+    get_current_user,
+    format_intake_email,
+    format_deal_intake_email,
+)
 from app.models.entities import (
     Client,
     EvidenceArtifact,
@@ -87,6 +91,8 @@ def detect_artifact_type(filename: str, content_type: Optional[str] = None) -> s
 def serialize_submission(sub: Submission, db: Session) -> Dict[str, Any]:
     """Serialize a Submission ORM model with full artifacts, placements, and latest job."""
     client_obj = db.query(Client).filter(Client.id == sub.client_id).first()
+    broker_obj = db.query(User).filter(User.id == sub.broker_id).first()
+    broker_alias = broker_obj.intake_alias if broker_obj else None
     artifacts = (
         db.query(EvidenceArtifact)
         .filter(EvidenceArtifact.submission_id == sub.id)
@@ -139,6 +145,8 @@ def serialize_submission(sub: Submission, db: Session) -> Dict[str, Any]:
         "updated_at": sub.updated_at,
         "artifact_count": len(artifacts),
         "placement_count": len(placements),
+        "intake_email": format_intake_email(broker_alias),
+        "deal_intake_email": format_deal_intake_email(broker_alias, sub.id),
         "evidence_artifacts": serialized_artifacts,
         "market_placements": placements,
         "latest_job": latest_job,

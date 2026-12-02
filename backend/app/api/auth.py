@@ -7,7 +7,13 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import verify_password, get_password_hash, create_access_token, get_current_user
+from app.core.security import (
+    verify_password,
+    get_password_hash,
+    create_access_token,
+    get_current_user,
+    generate_unique_intake_alias,
+)
 from app.models.entities import User
 from app.schemas.schemas import UserCreate, UserUpdate, UserLogin, UserResponse, Token, GoogleAuthRequest
 
@@ -28,7 +34,8 @@ def register(user_in: UserCreate, db: Session = Depends(get_db)):
         email=user_in.email,
         hashed_password=get_password_hash(user_in.password),
         full_name=user_in.full_name or user_in.email.split("@")[0].title(),
-        agency_name=user_in.agency_name or "TwinCover Commercial Advisors"
+        agency_name=user_in.agency_name or "TwinCover Commercial Advisors",
+        intake_alias=generate_unique_intake_alias(user_in.email, db),
     )
     db.add(user)
     db.commit()
@@ -120,14 +127,22 @@ async def google_auth(req: GoogleAuthRequest, db: Session = Depends(get_db)):
             hashed_password=get_password_hash(secrets.token_urlsafe(32)),
             full_name=payload.get("name") or email.split("@")[0].title(),
             agency_name=(req.agency_name or "").strip() or "TwinCover Commercial Advisors",
+            intake_alias=generate_unique_intake_alias(email, db),
         )
         db.add(user)
         db.commit()
         db.refresh(user)
-    elif not user.full_name and payload.get("name"):
-        user.full_name = payload["name"]
-        db.commit()
-        db.refresh(user)
+    else:
+        changed = False
+        if not user.full_name and payload.get("name"):
+            user.full_name = payload["name"]
+            changed = True
+        if not user.intake_alias:
+            user.intake_alias = generate_unique_intake_alias(user.email, db)
+            changed = True
+        if changed:
+            db.commit()
+            db.refresh(user)
 
     access_token = create_access_token(
         data={"sub": user.email, "user_id": user.id},

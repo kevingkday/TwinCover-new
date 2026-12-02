@@ -1,6 +1,67 @@
 const DEFAULT_SECRET_KEY = 'twincover-production-secret-key-super-secure-change-in-prod-2026';
 const DEFAULT_GOOGLE_CLIENT_ID = '298609254625-5mda01igci6vn3r9askeroa136blm58c.apps.googleusercontent.com';
+const DEFAULT_INTAKE_DOMAIN = 'twincover.com';
 const TOKEN_TTL_SECONDS = 60 * 60 * 24; // 24 hours
+const ALIAS_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const RESERVED_INTAKE_ALIASES = new Set([
+  'support',
+  'privacy',
+  'legal',
+  'admin',
+  'info',
+  'hello',
+  'noreply',
+  'billing',
+  'security',
+  'postmaster',
+  'broker',
+  'kevin',
+]);
+
+function buildAliasPrefix(email) {
+  const raw = String(email || 'producer').split('@')[0].toLowerCase();
+  const cleaned = raw.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20);
+  if (!cleaned || RESERVED_INTAKE_ALIASES.has(cleaned)) {
+    return 'producer';
+  }
+  return cleaned;
+}
+
+function randomAlnum(length = 4) {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  let out = '';
+  for (let i = 0; i < length; i += 1) {
+    out += ALIAS_ALPHABET[bytes[i] % ALIAS_ALPHABET.length];
+  }
+  return out;
+}
+
+async function generateUniqueIntakeAlias(email, env) {
+  const prefix = buildAliasPrefix(email);
+  for (let attempt = 0; attempt < 24; attempt += 1) {
+    const candidate = `${prefix}-${randomAlnum(4)}`;
+    if (RESERVED_INTAKE_ALIASES.has(candidate)) {
+      continue;
+    }
+    const existing = await env.DB.prepare('SELECT id FROM users WHERE intake_alias = ?')
+      .bind(candidate)
+      .first();
+    if (!existing) {
+      return candidate;
+    }
+  }
+  return `${prefix}-${randomAlnum(8)}`;
+}
+
+async function ensureUserIntakeAlias(user, env) {
+  if (!user) return null;
+  if (user.intake_alias) return user;
+  const alias = await generateUniqueIntakeAlias(user.email, env);
+  await env.DB.prepare(
+    'UPDATE users SET intake_alias = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+  ).bind(alias, user.id).run();
+  return { ...user, intake_alias: alias };
+}
 
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -141,12 +202,16 @@ async function verifyJwt(token, secret) {
   return payload;
 }
 
-function serializeUser(row) {
+function serializeUser(row, env) {
+  const domain = env?.INTAKE_EMAIL_DOMAIN || DEFAULT_INTAKE_DOMAIN;
+  const intakeAlias = row.intake_alias || null;
   return {
     id: row.id,
     email: row.email,
     full_name: row.full_name || '',
     agency_name: row.agency_name || 'TwinCover Commercial Advisors',
+    intake_alias: intakeAlias,
+    intake_email: intakeAlias ? `${intakeAlias}@${domain}` : null,
     created_at: row.created_at,
   };
 }
@@ -163,7 +228,7 @@ async function requireAuthUser(request, env) {
     return null;
   }
   const row = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(payload.sub).first();
-  return row || null;
+  return row ? ensureUserIntakeAlias(row, env) : null;
 }
 
 async function handleRegister(request, env) {
@@ -185,10 +250,11 @@ async function handleRegister(request, env) {
   const fullName = (body?.full_name || '').trim() || email.split('@')[0];
   const agencyName = (body?.agency_name || '').trim() || 'TwinCover Commercial Advisors';
   const hashedPassword = await hashPassword(password);
+  const intakeAlias = await generateUniqueIntakeAlias(email, env);
 
   await env.DB.prepare(
-    'INSERT INTO users (email, hashed_password, full_name, agency_name) VALUES (?, ?, ?, ?)'
-  ).bind(email, hashedPassword, fullName, agencyName).run();
+    'INSERT INTO users (email, hashed_password, full_name, agency_name, intake_alias) VALUES (?, ?, ?, ?, ?)'
+  ).bind(email, hashedPassword, fullName, agencyName, intakeAlias).run();
 
   const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
   const secret = env.SECRET_KEY || DEFAULT_SECRET_KEY;
@@ -197,7 +263,7 @@ async function handleRegister(request, env) {
   return jsonResponse({
     access_token: accessToken,
     token_type: 'bearer',
-    user: serializeUser(user),
+    user: serializeUser(user, env),
   }, 201);
 }
 
@@ -209,10 +275,11 @@ async function handleLogin(request, env) {
     return errorResponse('Email and password are required', 422);
   }
 
-  const user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
+  let user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
   if (!user || !(await verifyPassword(password, user.hashed_password))) {
     return errorResponse('Incorrect email or password', 401);
   }
+  user = await ensureUserIntakeAlias(user, env);
 
   const secret = env.SECRET_KEY || DEFAULT_SECRET_KEY;
   const accessToken = await signJwt({ sub: user.email, user_id: user.id }, secret);
@@ -220,7 +287,7 @@ async function handleLogin(request, env) {
   return jsonResponse({
     access_token: accessToken,
     token_type: 'bearer',
-    user: serializeUser(user),
+    user: serializeUser(user, env),
   });
 }
 
@@ -256,17 +323,21 @@ async function handleGoogle(request, env) {
     const hashedPassword = await hashPassword(randomPw);
     const fullName = (payload.name || '').trim() || email.split('@')[0];
     const agencyName = (body?.agency_name || '').trim() || 'TwinCover Commercial Advisors';
+    const intakeAlias = await generateUniqueIntakeAlias(email, env);
 
     await env.DB.prepare(
-      'INSERT INTO users (email, hashed_password, full_name, agency_name) VALUES (?, ?, ?, ?)'
-    ).bind(email, hashedPassword, fullName, agencyName).run();
+      'INSERT INTO users (email, hashed_password, full_name, agency_name, intake_alias) VALUES (?, ?, ?, ?, ?)'
+    ).bind(email, hashedPassword, fullName, agencyName, intakeAlias).run();
 
     user = await env.DB.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
-  } else if (!user.full_name && payload.name) {
-    await env.DB.prepare(
-      'UPDATE users SET full_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
-    ).bind(payload.name.trim(), user.id).run();
-    user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first();
+  } else {
+    if (!user.full_name && payload.name) {
+      await env.DB.prepare(
+        'UPDATE users SET full_name = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?'
+      ).bind(payload.name.trim(), user.id).run();
+      user = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first();
+    }
+    user = await ensureUserIntakeAlias(user, env);
   }
 
   const secret = env.SECRET_KEY || DEFAULT_SECRET_KEY;
@@ -275,7 +346,7 @@ async function handleGoogle(request, env) {
   return jsonResponse({
     access_token: accessToken,
     token_type: 'bearer',
-    user: serializeUser(user),
+    user: serializeUser(user, env),
   });
 }
 
@@ -284,7 +355,7 @@ async function handleGetMe(request, env) {
   if (!user) {
     return errorResponse('Could not validate credentials', 401);
   }
-  return jsonResponse(serializeUser(user));
+  return jsonResponse(serializeUser(user, env));
 }
 
 async function handlePatchMe(request, env) {
@@ -318,7 +389,7 @@ async function handlePatchMe(request, env) {
   ).bind(nextFullName, nextAgencyName, user.id).run();
 
   const updated = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(user.id).first();
-  return jsonResponse(serializeUser(updated));
+  return jsonResponse(serializeUser(updated, env));
 }
 
 export async function onRequest(context) {

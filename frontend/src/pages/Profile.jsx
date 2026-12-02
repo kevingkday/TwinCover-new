@@ -9,8 +9,13 @@ import {
   LogOut,
   Shield,
   Calendar,
+  Copy,
+  Check,
+  UserPlus,
+  Inbox,
 } from 'lucide-react';
 import { authApi } from '../api/authApi';
+import { downloadIntakeVCard } from '../api/intakeApi';
 
 export default function Profile({ onProfileUpdated, onLogout }) {
   const cachedUser = authApi.getCurrentUser();
@@ -21,6 +26,28 @@ export default function Profile({ onProfileUpdated, onLogout }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [copiedIntake, setCopiedIntake] = useState(false);
+
+  const intakeEmail = user?.intake_email || '';
+
+  const handleCopyIntakeEmail = async () => {
+    if (!intakeEmail) return;
+    try {
+      await navigator.clipboard.writeText(intakeEmail);
+      setCopiedIntake(true);
+      setTimeout(() => setCopiedIntake(false), 2000);
+    } catch {
+      // Fallback for non-HTTPS contexts
+      const el = document.createElement('textarea');
+      el.value = intakeEmail;
+      document.body.appendChild(el);
+      el.select();
+      document.execCommand('copy');
+      document.body.removeChild(el);
+      setCopiedIntake(true);
+      setTimeout(() => setCopiedIntake(false), 2000);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -246,6 +273,112 @@ export default function Profile({ onProfileUpdated, onLogout }) {
             </button>
           </div>
         </form>
+      </div>
+
+      {/* Universal Email Intake Address & vCard Onboarding */}
+      <div
+        className="glass-panel"
+        style={{
+          padding: '24px 28px',
+          marginTop: '20px',
+          background: '#FFFFFF',
+          border: '1px solid #E2E8F0',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '12px', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <div
+              style={{
+                width: '36px',
+                height: '36px',
+                borderRadius: '10px',
+                background: '#EFF6FF',
+                border: '1px solid #BFDBFE',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#2563EB',
+              }}
+            >
+              <Inbox size={18} />
+            </div>
+            <div>
+              <h2 style={{ fontSize: '16px', fontWeight: 700, color: '#0F172A', margin: 0 }}>
+                Email Intake Address
+              </h2>
+              <p style={{ fontSize: '12.5px', color: '#64748B', margin: '2px 0 0 0' }}>
+                Forward or BCC client &amp; underwriter emails from Gmail, Outlook, or Apple Mail — zero OAuth required.
+              </p>
+            </div>
+          </div>
+          <span
+            style={{
+              fontSize: '11px',
+              fontWeight: 700,
+              padding: '3px 10px',
+              borderRadius: '999px',
+              background: '#ECFDF5',
+              color: '#047857',
+              border: '1px solid #A7F3D0',
+            }}
+          >
+            Zero-OAuth • Always On
+          </span>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            flexWrap: 'wrap',
+            padding: '12px 14px',
+            borderRadius: '10px',
+            background: '#F8FAFC',
+            border: '1px solid #E2E8F0',
+          }}
+        >
+          <code
+            style={{
+              fontFamily: 'var(--font-mono)',
+              fontSize: '13.5px',
+              fontWeight: 700,
+              color: '#0F172A',
+              wordBreak: 'break-all',
+            }}
+          >
+            {intakeEmail || (loading ? 'Loading intake address...' : 'Not provisioned yet')}
+          </code>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={handleCopyIntakeEmail}
+              disabled={!intakeEmail}
+              className="btn btn-secondary btn-sm"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+            >
+              {copiedIntake ? <Check size={14} color="#059669" /> : <Copy size={14} />}
+              <span>{copiedIntake ? 'Copied' : 'Copy Address'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => downloadIntakeVCard(intakeEmail)}
+              disabled={!intakeEmail}
+              className="btn btn-primary btn-sm"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+            >
+              <UserPlus size={14} />
+              <span>Save to Contacts (.vcf)</span>
+            </button>
+          </div>
+        </div>
+
+        <p style={{ fontSize: '12px', color: '#64748B', marginTop: '10px', marginBottom: 0, lineHeight: 1.5 }}>
+          Save <strong>TwinCover</strong> to your contacts once, then simply type <code>TwinCover</code> in <strong>Forward</strong> or <strong>BCC</strong>. Matched emails and PDFs file straight into the deal&apos;s Immutable Evidence Vault; new prospects land in your <strong>Intake Inbox</strong>.
+        </p>
       </div>
     </div>
   );

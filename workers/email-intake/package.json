@@ -1,0 +1,19 @@
+{
+  "name": "twincover-email-intake-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Email Worker for TwinCover universal forward/BCC intake with 24/7 D1 + R2 offline buffer.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "check": "node --check src/index.js",
+    "types": "wrangler types"
+  },
+  "dependencies": {
+    "postal-mime": "^2.4.7"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

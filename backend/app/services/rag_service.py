@@ -142,6 +142,52 @@ class RagService:
 
         logger.info(f"Indexed {len(chunks)} chunks into client_{client_id} collection for {filename}")
 
+    async def index_artifact(
+        self,
+        client_id: int,
+        artifact_id: int,
+        filename: str,
+        raw_text: str,
+        section_title: str = "Inbound Email Evidence",
+    ):
+        """
+        Index an EvidenceArtifact (such as an email_thread or attachment) into the client's
+        isolated ChromaDB collection (`client_{client_id}`) using `nomic-embed-text`.
+        """
+        text = (raw_text or "").strip()
+        if not text:
+            return
+        collection = self.get_or_create_client_collection(client_id)
+        chunks = self.chunk_policy_text(text, policy_id=0, client_id=client_id, filename=filename)
+        if not chunks:
+            return
+
+        ids = [f"art{artifact_id}_c{idx}" for idx in range(len(chunks))]
+        documents = [c["text"] for c in chunks]
+        metadatas = [
+            {
+                "policy_id": 0,
+                "artifact_id": artifact_id,
+                "client_id": client_id,
+                "filename": filename,
+                "section_title": section_title,
+                "chunk_index": idx,
+            }
+            for idx in range(len(chunks))
+        ]
+
+        test_embed = await ollama_client.get_embedding("test")
+        if test_embed:
+            embeddings = []
+            for doc in documents:
+                emb = await ollama_client.get_embedding(doc[:2000])
+                embeddings.append(emb or test_embed)
+            collection.upsert(ids=ids, documents=documents, embeddings=embeddings, metadatas=metadatas)
+        else:
+            collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
+
+        logger.info(f"Indexed {len(chunks)} evidence chunks into client_{client_id} for artifact art_{artifact_id}")
+
     async def query(self, client_id: int, query_text: str, top_k: int = 4) -> Dict[str, Any]:
         """
         Query strictly within client_{client_id} collection and generate an insurance answer.

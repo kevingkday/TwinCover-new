@@ -322,6 +322,26 @@ class MultimodalExtractionEngine:
         Extract structured raw content with page numbers, timestamps, or vision observations
         for a single `EvidenceArtifact`. Never modifies or deletes the raw file on disk.
         """
+        if artifact_type == "email_thread":
+            email_body = raw_note_text or ""
+            if not email_body and file_path and os.path.exists(file_path):
+                with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                    email_body = f.read()
+            ref_label = original_filename or "Inbound Email Thread"
+            return {
+                "artifact_type": "email_thread",
+                "filename": original_filename or "inbound_email.txt",
+                "reference": ref_label,
+                "text": email_body.strip(),
+                "segments": [
+                    {
+                        "reference": ref_label,
+                        "text": email_body.strip()[:3000],
+                    }
+                ],
+                "engine": "Universal Email Intake",
+            }
+
         if artifact_type == "text_note":
             note_body = raw_note_text or ""
             if not note_body and file_path and os.path.exists(file_path):
