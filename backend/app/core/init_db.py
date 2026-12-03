@@ -146,6 +146,17 @@ def init_db():
                 db.execute(text("ALTER TABLE policies ADD COLUMN classification_engine VARCHAR(100)"))
             db.commit()
 
+        # Ensure address/website columns exist on existing SQLite clients table
+        client_cols = [
+            row[1] for row in db.execute(text("PRAGMA table_info(clients)")).fetchall()
+        ]
+        if client_cols:
+            if "address" not in client_cols:
+                db.execute(text("ALTER TABLE clients ADD COLUMN address TEXT"))
+            if "website" not in client_cols:
+                db.execute(text("ALTER TABLE clients ADD COLUMN website VARCHAR(255)"))
+            db.commit()
+
         # Ensure intake_alias column exists on existing SQLite users table and backfill
         user_cols = [
             row[1] for row in db.execute(text("PRAGMA table_info(users)")).fetchall()

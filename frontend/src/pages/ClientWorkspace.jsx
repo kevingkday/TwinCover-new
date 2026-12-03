@@ -2,23 +2,27 @@ import React, { useState, useEffect } from 'react';
 import { 
   ArrowLeft, Building2, FileText, CheckCircle2, Clock, 
   Sparkles, Download, Trash2, Shield, HelpCircle, History, 
-  ExternalLink, UploadCloud, RefreshCw 
+  ExternalLink, UploadCloud, RefreshCw, Pencil, MapPin, Globe, Briefcase 
 } from 'lucide-react';
 import { clientsApi } from '../api/clientsApi';
 import { policiesApi } from '../api/policiesApi';
 import { lettersApi } from '../api/lettersApi';
+import { submissionsApi } from '../api/submissionsApi';
 import DragDropUpload, { getDocTypeMeta } from '../components/DragDropUpload';
 import SideBySideReview from '../components/SideBySideReview';
 import LetterGenerator from '../components/LetterGenerator';
 import ClientRagDrawer from '../components/ClientRagDrawer';
+import ClientEditModal from '../components/ClientEditModal';
 
 export default function ClientWorkspace({ clientId, onBack }) {
   const [client, setClient] = useState(null);
   const [policies, setPolicies] = useState([]);
+  const [submissions, setSubmissions] = useState([]);
   const [selectedPolicy, setSelectedPolicy] = useState(null);
-  const [activeTab, setActiveTab] = useState('intake'); // 'intake' | 'review' | 'letters' | 'rag' | 'history'
+  const [activeTab, setActiveTab] = useState('intake'); // 'intake' | 'applications' | 'review' | 'letters' | 'rag' | 'history'
   const [loading, setLoading] = useState(true);
   const [lettersHistory, setLettersHistory] = useState([]);
+  const [showEditClientModal, setShowEditClientModal] = useState(false);
 
   useEffect(() => {
     loadWorkspace();
@@ -30,8 +34,12 @@ export default function ClientWorkspace({ clientId, onBack }) {
       const clientData = await clientsApi.getClient(clientId);
       setClient(clientData);
 
-      const pols = await policiesApi.getClientPolicies(clientId);
+      const [pols, subs] = await Promise.all([
+        policiesApi.getClientPolicies(clientId),
+        submissionsApi.listSubmissions({ clientId }).catch(() => []),
+      ]);
       setPolicies(pols);
+      setSubmissions(subs || []);
 
       if (pols.length > 0) {
         // Fetch full policy detail for the first policy (including raw_text)
@@ -147,22 +155,42 @@ export default function ClientWorkspace({ clientId, onBack }) {
                 </span>
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: '18px', marginTop: '6px', fontSize: '13px', color: 'var(--text-muted)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginTop: '6px', fontSize: '13px', color: 'var(--text-muted)', flexWrap: 'wrap' }}>
                 {client.primary_contact && <span>👤 Contact: <strong style={{ color: 'var(--text-secondary)' }}>{client.primary_contact}</strong></span>}
                 {client.email && <span>✉️ {client.email}</span>}
                 {client.phone && <span>📞 {client.phone}</span>}
+                {client.address && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                    <MapPin size={13} /> {client.address}
+                  </span>
+                )}
+                {client.website && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                    <Globe size={13} /> {client.website}
+                  </span>
+                )}
               </div>
             </div>
           </div>
 
-          {/* Quick Metrics */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+          {/* Quick Metrics & Edit Client */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              onClick={() => setShowEditClientModal(true)}
+              className="btn btn-secondary btn-sm"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+            >
+              <Pencil size={14} color="#2563EB" />
+              <span>Edit Client</span>
+            </button>
+
             <div style={{ textAlign: 'right' }}>
               <div style={{ fontSize: '12px', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600 }}>
-                Policies Ingested
+                Policies / Apps
               </div>
-              <div style={{ fontSize: '18px', fontWeight: 700, color: '#0F172A' }}>
-                {policies.length} Document{policies.length !== 1 ? 's' : ''}
+              <div style={{ fontSize: '16px', fontWeight: 700, color: '#0F172A' }}>
+                {policies.length} Pol · {submissions.length} App{submissions.length !== 1 ? 's' : ''}
               </div>
             </div>
 
@@ -205,8 +233,16 @@ export default function ClientWorkspace({ clientId, onBack }) {
           style={{ fontSize: '13.5px', padding: '8px 16px', borderRadius: '8px 8px 0 0' }}
         >
           <UploadCloud size={16} />
-          <span>1. Policy Intake & Ingestion</span>
-          <span style={{ fontSize: '11px', opacity: 0.8 }}>({policies.length})</span>
+          <span>1. Policies ({policies.length})</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('applications')}
+          className={`btn ${activeTab === 'applications' ? 'btn-primary' : 'btn-ghost'}`}
+          style={{ fontSize: '13.5px', padding: '8px 16px', borderRadius: '8px 8px 0 0' }}
+        >
+          <Briefcase size={16} />
+          <span>Applications &amp; Submissions ({submissions.length})</span>
         </button>
 
         <button
@@ -417,6 +453,70 @@ export default function ClientWorkspace({ clientId, onBack }) {
       )}
 
       {/* Tab 5: Drafted Letter History */}
+      {/* Tab: Applications & Pre-Bind Submissions */}
+      {activeTab === 'applications' && (
+        <div className="glass-panel" style={{ padding: '24px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+            <div>
+              <div style={{ fontSize: '16px', fontWeight: 700, color: '#0F172A' }}>
+                Pre-Bind Applications &amp; Submissions for {client.name}
+              </div>
+              <div style={{ fontSize: '12.5px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                All active and historical commercial applications, evidence artifacts, and carrier placements linked to this client.
+              </div>
+            </div>
+          </div>
+
+          {submissions.length === 0 ? (
+            <div style={{ padding: '36px', textAlign: 'center', color: 'var(--text-muted)' }}>
+              No applications or pre-bind submissions linked to {client.name} yet. Create one in Pre-Bind Copilot or forward a client email to your TwinCover intake address.
+            </div>
+          ) : (
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Application / Submission Title</th>
+                  <th>Specialty Line</th>
+                  <th>Stage</th>
+                  <th>Evidence Artifacts</th>
+                  <th>Updated</th>
+                </tr>
+              </thead>
+              <tbody>
+                {submissions.map((sub) => (
+                  <tr key={sub.id}>
+                    <td>
+                      <div style={{ fontWeight: 600, color: '#0F172A' }}>{sub.title}</div>
+                      {sub.deal_intake_email && (
+                        <div style={{ fontSize: '11.5px', fontFamily: 'var(--font-mono)', color: '#64748B', marginTop: '2px' }}>
+                          {sub.deal_intake_email}
+                        </div>
+                      )}
+                    </td>
+                    <td>
+                      <span className="badge badge-blue" style={{ fontSize: '11px' }}>
+                        {sub.specialty_line}
+                      </span>
+                    </td>
+                    <td>
+                      <span className={sub.verified_at ? 'badge badge-verified' : 'badge badge-pending'} style={{ fontSize: '11px' }}>
+                        {sub.status}
+                      </span>
+                    </td>
+                    <td style={{ fontSize: '13px', color: '#334155', fontWeight: 600 }}>
+                      {sub.artifact_count || 0} item{(sub.artifact_count || 0) === 1 ? '' : 's'}
+                    </td>
+                    <td style={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+                      {sub.updated_at ? new Date(sub.updated_at).toLocaleString() : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
       {activeTab === 'history' && (
         <div className="glass-panel" style={{ padding: '24px' }}>
           <div style={{ fontSize: '16px', fontWeight: 600, marginBottom: '16px' }}>
@@ -471,6 +571,13 @@ export default function ClientWorkspace({ clientId, onBack }) {
           )}
         </div>
       )}
+
+      <ClientEditModal
+        client={client}
+        isOpen={showEditClientModal}
+        onClose={() => setShowEditClientModal(false)}
+        onSaved={(updated) => setClient(updated)}
+      />
     </div>
   );
 }

@@ -38,6 +38,8 @@ class Client(Base):
     primary_contact = Column(String(255), nullable=True)
     email = Column(String(255), nullable=True)
     phone = Column(String(100), nullable=True)
+    address = Column(Text, nullable=True)
+    website = Column(String(255), nullable=True)
     notes = Column(Text, nullable=True)
     status = Column(String(50), nullable=False, default="active")
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

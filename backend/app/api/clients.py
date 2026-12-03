@@ -6,15 +6,40 @@ from sqlalchemy import or_
 
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.models.entities import User, Client, Policy, ExtractedFields
+from app.models.entities import User, Client, Policy, ExtractedFields, Submission
 from app.schemas.schemas import ClientCreate, ClientUpdate, ClientResponse
 
 router = APIRouter(prefix="/clients", tags=["Clients"])
 
 
+def _serialize_client(client: Client, db: Session) -> ClientResponse:
+    policies = db.query(Policy).filter(Policy.client_id == client.id).all()
+    policy_count = len(policies)
+    verified_count = sum(1 for p in policies if p.extracted_fields and p.extracted_fields.verified)
+    submission_count = db.query(Submission).filter(Submission.client_id == client.id).count()
+    return ClientResponse(
+        id=client.id,
+        user_id=client.user_id,
+        name=client.name,
+        account_number=client.account_number,
+        primary_contact=client.primary_contact,
+        email=client.email,
+        phone=client.phone,
+        address=client.address,
+        website=client.website,
+        notes=client.notes,
+        status=client.status,
+        created_at=client.created_at,
+        updated_at=client.updated_at,
+        policy_count=policy_count,
+        verified_policy_count=verified_count,
+        submission_count=submission_count,
+    )
+
+
 @router.get("/", response_model=List[ClientResponse])
 def list_clients(
-    q: Optional[str] = Query(None, description="Search by name, account number or contact"),
+    q: Optional[str] = Query(None, description="Search by name, account number, contact, or address"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -28,36 +53,13 @@ def list_clients(
                 Client.name.ilike(search_filter),
                 Client.account_number.ilike(search_filter),
                 Client.primary_contact.ilike(search_filter),
-                Client.email.ilike(search_filter)
+                Client.email.ilike(search_filter),
+                Client.address.ilike(search_filter),
             )
         )
 
     clients = query.order_by(Client.created_at.desc()).all()
-    results = []
-
-    for client in clients:
-        policies = db.query(Policy).filter(Policy.client_id == client.id).all()
-        policy_count = len(policies)
-        verified_count = sum(1 for p in policies if p.extracted_fields and p.extracted_fields.verified)
-
-        resp = ClientResponse(
-            id=client.id,
-            user_id=client.user_id,
-            name=client.name,
-            account_number=client.account_number,
-            primary_contact=client.primary_contact,
-            email=client.email,
-            phone=client.phone,
-            notes=client.notes,
-            status=client.status,
-            created_at=client.created_at,
-            updated_at=client.updated_at,
-            policy_count=policy_count,
-            verified_policy_count=verified_count
-        )
-        results.append(resp)
-
-    return results
+    return [_serialize_client(client, db) for client in clients]
 
 
 @router.post("/", response_model=ClientResponse, status_code=status.HTTP_201_CREATED)
@@ -67,7 +69,6 @@ def create_client(
     current_user: User = Depends(get_current_user)
 ):
     """Create a new commercial client record."""
-    # Auto-generate account number if not provided
     account_num = client_in.account_number
     if not account_num:
         rand_suffix = random.randint(10000, 99999)
@@ -76,11 +77,13 @@ def create_client(
 
     client = Client(
         user_id=current_user.id,
-        name=client_in.name,
+        name=client_in.name.strip(),
         account_number=account_num,
         primary_contact=client_in.primary_contact,
         email=client_in.email,
         phone=client_in.phone,
+        address=client_in.address,
+        website=client_in.website,
         notes=client_in.notes,
         status=client_in.status or "active"
     )
@@ -88,21 +91,7 @@ def create_client(
     db.commit()
     db.refresh(client)
 
-    return ClientResponse(
-        id=client.id,
-        user_id=client.user_id,
-        name=client.name,
-        account_number=client.account_number,
-        primary_contact=client.primary_contact,
-        email=client.email,
-        phone=client.phone,
-        notes=client.notes,
-        status=client.status,
-        created_at=client.created_at,
-        updated_at=client.updated_at,
-        policy_count=0,
-        verified_policy_count=0
-    )
+    return _serialize_client(client, db)
 
 
 @router.get("/{client_id}", response_model=ClientResponse)
@@ -116,25 +105,7 @@ def get_client(
     if not client:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found")
 
-    policies = db.query(Policy).filter(Policy.client_id == client.id).all()
-    policy_count = len(policies)
-    verified_count = sum(1 for p in policies if p.extracted_fields and p.extracted_fields.verified)
-
-    return ClientResponse(
-        id=client.id,
-        user_id=client.user_id,
-        name=client.name,
-        account_number=client.account_number,
-        primary_contact=client.primary_contact,
-        email=client.email,
-        phone=client.phone,
-        notes=client.notes,
-        status=client.status,
-        created_at=client.created_at,
-        updated_at=client.updated_at,
-        policy_count=policy_count,
-        verified_policy_count=verified_count
-    )
+    return _serialize_client(client, db)
 
 
 @router.put("/{client_id}", response_model=ClientResponse)
@@ -151,30 +122,14 @@ def update_client(
 
     update_data = client_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():
+        if field == "name" and isinstance(value, str):
+            value = value.strip()
         setattr(client, field, value)
 
     db.commit()
     db.refresh(client)
 
-    policies = db.query(Policy).filter(Policy.client_id == client.id).all()
-    policy_count = len(policies)
-    verified_count = sum(1 for p in policies if p.extracted_fields and p.extracted_fields.verified)
-
-    return ClientResponse(
-        id=client.id,
-        user_id=client.user_id,
-        name=client.name,
-        account_number=client.account_number,
-        primary_contact=client.primary_contact,
-        email=client.email,
-        phone=client.phone,
-        notes=client.notes,
-        status=client.status,
-        created_at=client.created_at,
-        updated_at=client.updated_at,
-        policy_count=policy_count,
-        verified_policy_count=verified_count
-    )
+    return _serialize_client(client, db)
 
 
 @router.delete("/{client_id}", status_code=status.HTTP_204_NO_CONTENT)

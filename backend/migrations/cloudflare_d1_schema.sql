@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS clients (
     primary_contact TEXT,
     email TEXT,
     phone TEXT,
+    address TEXT,
+    website TEXT,
     notes TEXT,
     status TEXT NOT NULL DEFAULT 'active',
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,

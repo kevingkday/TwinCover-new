@@ -115,6 +115,24 @@ def test_client_crud():
     assert get_resp.status_code == 200
     assert get_resp.json()["name"] == "Pacific Freight Logistics"
 
+    # Update client name, address, website, and contact
+    upd_resp = client.put(
+        f"/api/clients/{c_id}",
+        json={
+            "name": "Pacific Freight Logistics Inc.",
+            "address": "1200 West Georgia St, Vancouver, BC V6E 4R2",
+            "website": "https://pacificfreight.ca",
+            "primary_contact": "Sarah Connor, VP Operations",
+            "email": "",
+        },
+        headers=headers,
+    )
+    assert upd_resp.status_code == 200
+    assert upd_resp.json()["name"] == "Pacific Freight Logistics Inc."
+    assert upd_resp.json()["address"] == "1200 West Georgia St, Vancouver, BC V6E 4R2"
+    assert upd_resp.json()["website"] == "https://pacificfreight.ca"
+    assert upd_resp.json()["email"] is None
+
     # List with search
     list_resp = client.get("/api/clients/?q=Pacific", headers=headers)
     assert list_resp.status_code == 200

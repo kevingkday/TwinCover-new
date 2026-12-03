@@ -1,18 +1,22 @@
 import React, { useState, useEffect } from 'react';
-import { Plus, Search, Building2, User, ArrowRight, CheckCircle2, Clock, FileText, AlertCircle, X } from 'lucide-react';
+import { Plus, Search, Building2, User, ArrowRight, CheckCircle2, Clock, FileText, AlertCircle, X, Pencil, MapPin } from 'lucide-react';
 import { clientsApi } from '../api/clientsApi';
+import ClientEditModal from '../components/ClientEditModal';
 
 export default function ClientsList({ onSelectClient }) {
   const [clients, setClients] = useState([]);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingClient, setEditingClient] = useState(null);
   const [newClient, setNewClient] = useState({
     name: '',
     account_number: '',
     primary_contact: '',
     email: '',
     phone: '',
+    address: '',
+    website: '',
     notes: ''
   });
   const [submitting, setSubmitting] = useState(false);
@@ -47,6 +51,8 @@ export default function ClientsList({ onSelectClient }) {
         primary_contact: '',
         email: '',
         phone: '',
+        address: '',
+        website: '',
         notes: ''
       });
       loadClients();
@@ -191,6 +197,12 @@ export default function ClientsList({ onSelectClient }) {
                     <div style={{ fontWeight: 600, color: '#0F172A', fontSize: '14.5px' }}>
                       {c.name}
                     </div>
+                    {c.address && (
+                      <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                        <MapPin size={11} color="#64748B" />
+                        <span>{c.address}</span>
+                      </div>
+                    )}
                     {c.notes && (
                       <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '2px', maxWidth: '320px', textOverflow: 'ellipsis', overflow: 'hidden', whiteSpace: 'nowrap' }}>
                         {c.notes}
@@ -211,7 +223,7 @@ export default function ClientsList({ onSelectClient }) {
                     )}
                   </td>
                   <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                       <span style={{ fontWeight: 600 }}>{c.policy_count || 0}</span>
                       {c.verified_policy_count > 0 ? (
                         <span className="badge badge-verified" style={{ fontSize: '11px' }}>
@@ -222,6 +234,11 @@ export default function ClientsList({ onSelectClient }) {
                           <Clock size={12} /> Pending audit
                         </span>
                       )}
+                      {c.submission_count > 0 && (
+                        <span className="badge badge-blue" style={{ fontSize: '11px' }}>
+                          {c.submission_count} app{c.submission_count === 1 ? '' : 's'}
+                        </span>
+                      )}
                     </div>
                   </td>
                   <td>
@@ -230,14 +247,26 @@ export default function ClientsList({ onSelectClient }) {
                     </span>
                   </td>
                   <td style={{ textAlign: 'right' }}>
-                    <button
-                      onClick={() => onSelectClient(c.id)}
-                      className="btn btn-secondary btn-sm"
-                      style={{ gap: '6px' }}
-                    >
-                      <span>Open Workspace</span>
-                      <ArrowRight size={14} />
-                    </button>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                      <button
+                        type="button"
+                        onClick={() => setEditingClient(c)}
+                        className="btn btn-secondary btn-sm"
+                        style={{ gap: '5px' }}
+                        title="Edit client name, address, contact, email & notes"
+                      >
+                        <Pencil size={13} />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        onClick={() => onSelectClient(c.id)}
+                        className="btn btn-secondary btn-sm"
+                        style={{ gap: '6px' }}
+                      >
+                        <span>Open Workspace</span>
+                        <ArrowRight size={14} />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -338,6 +367,17 @@ export default function ClientsList({ onSelectClient }) {
                 </div>
               </div>
 
+              <div className="form-group">
+                <label className="form-label">Mailing / Risk Address</label>
+                <input
+                  type="text"
+                  value={newClient.address}
+                  onChange={e => setNewClient({ ...newClient, address: e.target.value })}
+                  placeholder="e.g. 1200 West Georgia St, Suite 400, Vancouver, BC V6E 4R2"
+                  className="form-input"
+                />
+              </div>
+
               <div className="form-group" style={{ marginBottom: '22px' }}>
                 <label className="form-label">Account Risk Profile & Operational Notes</label>
                 <textarea
@@ -361,6 +401,15 @@ export default function ClientsList({ onSelectClient }) {
           </div>
         </div>
       )}
+
+      <ClientEditModal
+        client={editingClient}
+        isOpen={Boolean(editingClient)}
+        onClose={() => setEditingClient(null)}
+        onSaved={(updated) => {
+          setClients((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+        }}
+      />
     </div>
   );
 }

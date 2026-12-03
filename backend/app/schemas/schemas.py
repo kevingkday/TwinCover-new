@@ -80,8 +80,17 @@ class ClientBase(BaseModel):
     primary_contact: Optional[str] = None
     email: Optional[EmailStr] = None
     phone: Optional[str] = None
+    address: Optional[str] = None
+    website: Optional[str] = None
     notes: Optional[str] = None
     status: str = "active"
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def empty_email_to_none(cls, v):
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
 
 class ClientCreate(ClientBase):
@@ -94,8 +103,17 @@ class ClientUpdate(BaseModel):
     primary_contact: Optional[str] = None
     email: Optional[EmailStr] = None
     phone: Optional[str] = None
+    address: Optional[str] = None
+    website: Optional[str] = None
     notes: Optional[str] = None
     status: Optional[str] = None
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def empty_email_to_none(cls, v):
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
 
 class ClientResponse(ClientBase):
@@ -105,6 +123,7 @@ class ClientResponse(ClientBase):
     updated_at: datetime
     policy_count: int = 0
     verified_policy_count: int = 0
+    submission_count: int = 0
 
     model_config = ConfigDict(from_attributes=True)
 
