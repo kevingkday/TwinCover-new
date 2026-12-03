@@ -18,6 +18,7 @@ from app.models.entities import (
     MarketPlacement,
     SubmissionJob,
     InboundEmail,
+    SignatureRequest,
 )
 
 logger = logging.getLogger(__name__)

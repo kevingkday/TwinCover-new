@@ -1,0 +1,302 @@
+import base64
+import io
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+from pypdf import PdfReader
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.database import Base, get_db
+from app.models.entities import EvidenceArtifact
+from app.services.ollama_client import ollama_client
+from main import app
+
+TEST_DB_URL = "sqlite:///./test_esign.db"
+test_engine = create_engine(TEST_DB_URL, connect_args={"check_same_thread": False})
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
+
+
+def override_get_db():
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@pytest.fixture(scope="module")
+def client():
+    prev_override = app.dependency_overrides.get(get_db)
+    app.dependency_overrides[get_db] = override_get_db
+    Base.metadata.drop_all(bind=test_engine)
+    Base.metadata.create_all(bind=test_engine)
+
+    orig_generate = ollama_client.generate
+    orig_embed = ollama_client.get_embedding
+
+    async def _fast_generate(*args, **kwargs):
+        return '{"Domestic_Revenue_Last": "750,000", "Manual_Payroll": "180,000"}'
+
+    async def _fast_embed(*args, **kwargs):
+        return None
+
+    ollama_client.generate = _fast_generate
+    ollama_client.get_embedding = _fast_embed
+    try:
+        with TestClient(app) as tc:
+            yield tc
+    finally:
+        ollama_client.generate = orig_generate
+        ollama_client.get_embedding = orig_embed
+        if prev_override is not None:
+            app.dependency_overrides[get_db] = prev_override
+        else:
+            app.dependency_overrides.pop(get_db, None)
+
+
+def _make_sample_acroform_pdf() -> bytes:
+    """Generate a realistic fillable AcroForm renewal PDF (like SPG Canada)."""
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
+    c.setFont("Helvetica-Bold", 14)
+    c.drawString(50, 740, "SPG Canada - RENEWAL APPLICATION")
+    c.setFont("Helvetica", 10)
+    c.drawString(50, 700, "Named Insured:")
+    c.acroForm.textfield(
+        name="Named_Insured",
+        tooltip="Named Insured",
+        x=150,
+        y=692,
+        width=280,
+        height=20,
+        value="MarjanDaVinci Laser & Cosmetics Inc.",
+    )
+    c.drawString(50, 660, "Last Complete Year Domestic Revenue:")
+    c.acroForm.textfield(
+        name="Domestic_Revenue_Last",
+        tooltip="Last Complete Financial Year Domestic Revenue",
+        x=250,
+        y=652,
+        width=140,
+        height=20,
+    )
+    c.drawString(50, 620, "Manual Payroll (At Premises):")
+    c.acroForm.textfield(
+        name="Manual_Payroll",
+        tooltip="Annual Payroll Manual Work At Premises",
+        x=250,
+        y=612,
+        width=140,
+        height=20,
+    )
+    c.drawString(50, 580, "Aware of any claims or circumstances?")
+    c.acroForm.checkbox(
+        name="Claims_Awareness_No",
+        tooltip="Aware of any claims No",
+        x=260,
+        y=576,
+        size=14,
+        checked=False,
+    )
+    c.drawString(50, 220, "NOTICE TO APPLICANT: I CERTIFY THAT ALL STATEMENTS MADE IN THIS APPLICATION ARE COMPLETE AND ACCURATE.")
+    c.drawString(50, 150, "Signature of Applicant:")
+    c.acroForm.textfield(
+        name="Signature_of_Applicant",
+        tooltip="Signature of Applicant",
+        x=170,
+        y=140,
+        width=200,
+        height=28,
+    )
+    c.drawString(390, 150, "Position:")
+    c.acroForm.textfield(
+        name="Position",
+        tooltip="Position",
+        x=440,
+        y=142,
+        width=130,
+        height=20,
+        value="Medical Director",
+    )
+    c.drawString(50, 110, "Please print name here:")
+    c.acroForm.textfield(
+        name="Printed_Name",
+        tooltip="Please print name here",
+        x=170,
+        y=102,
+        width=200,
+        height=20,
+        value="Dr. Vahid Sahiholnasab",
+    )
+    c.drawString(390, 110, "Date:")
+    c.acroForm.textfield(
+        name="Date",
+        tooltip="Date",
+        x=440,
+        y=102,
+        width=130,
+        height=20,
+    )
+    c.save()
+    return buf.getvalue()
+
+
+def _make_sample_signature_png_data_url() -> str:
+    img = Image.new("RGBA", (120, 40), (255, 255, 255, 0))
+    for x in range(15, 105):
+        img.putpixel((x, 20), (15, 23, 42, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_full_native_renewal_fill_and_sign_lifecycle(client: TestClient):
+    # 1. Register broker + create client & submission
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "esign_broker@northstarbrokerage.ca",
+            "password": "TwinCover2026!",
+            "full_name": "Kevin Day",
+            "agency_name": "Ocean Falls Insurance Services",
+        },
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    c_resp = client.post(
+        "/api/clients/",
+        json={
+            "name": "MarjanDaVinci Laser & Cosmetics Inc.",
+            "primary_contact": "Dr. Vahid Sahiholnasab",
+            "email": "clinic@marjandavinci.ca",
+        },
+        headers=headers,
+    )
+    assert c_resp.status_code == 201
+    c_id = c_resp.json()["id"]
+
+    sub_resp = client.post(
+        "/api/submissions/",
+        json={
+            "client_id": c_id,
+            "title": "MarjanDaVinci — SPG Professional Lines Renewal",
+            "specialty_line": "general_commercial",
+        },
+        headers=headers,
+    )
+    assert sub_resp.status_code == 201
+    sub_id = sub_resp.json()["id"]
+
+    # 2. Broker uploads blank AcroForm PDF + prior PDF -> extracts fields & pre-fills
+    blank_pdf_bytes = _make_sample_acroform_pdf()
+    prior_pdf_bytes = _make_sample_acroform_pdf()
+    create_resp = client.post(
+        f"/api/esign/submissions/{sub_id}/requests",
+        files={
+            "blank_pdf": ("SPG_Renewal_2026.pdf", blank_pdf_bytes, "application/pdf"),
+            "prior_pdf": ("Cansure_Renewal_2025.pdf", prior_pdf_bytes, "application/pdf"),
+        },
+        headers=headers,
+    )
+    assert create_resp.status_code == 201
+    req_data = create_resp.json()
+    assert req_data["is_acroform"] is True
+    assert req_data["signer_name"] == "Dr. Vahid Sahiholnasab"
+    assert req_data["signer_position"] == "Medical Director"
+    fields_by_name = {f["name"]: f for f in req_data["fields"]}
+    assert fields_by_name["Named_Insured"]["value"] == "MarjanDaVinci Laser & Cosmetics Inc."
+    assert fields_by_name["Domestic_Revenue_Last"]["value"] == "750,000"
+    assert fields_by_name["Claims_Awareness_No"]["requires_confirmation"] is True
+
+    token = req_data["token"]
+    req_id = req_data["id"]
+
+    # 3. Broker activates link
+    upd = client.put(
+        f"/api/esign/requests/{req_id}",
+        json={"status": "sent"},
+        headers=headers,
+    )
+    assert upd.status_code == 200
+    assert upd.json()["status"] == "sent"
+
+    # 4. Insured opens public zero-login link (no Authorization header!)
+    pub_get = client.get(f"/api/esign/public/{token}")
+    assert pub_get.status_code == 200
+    pub_data = pub_get.json()
+    assert pub_data["status"] == "viewed"
+    assert pub_data["agency_name"] == "Ocean Falls Insurance Services"
+    assert "NOTICE TO APPLICANT" in (pub_data["legal_notice_text"] or "")
+
+    # 5. Insured submits confirmed values + drawn PNG signature
+    submit_resp = client.post(
+        f"/api/esign/public/{token}/submit",
+        json={
+            "values": {
+                "Named_Insured": "MarjanDaVinci Laser & Cosmetics Inc.",
+                "Domestic_Revenue_Last": "750,000",
+                "Manual_Payroll": "185,000",
+                "Claims_Awareness_No": True,
+                "Position": "Medical Director",
+                "Printed_Name": "Dr. Vahid Sahiholnasab",
+                "Date": "Dec 3, 2026",
+            },
+            "signer_name": "Dr. Vahid Sahiholnasab",
+            "signer_position": "Medical Director",
+            "signer_email": "clinic@marjandavinci.ca",
+            "signed_date": "Dec 3, 2026",
+            "signature_data_url": _make_sample_signature_png_data_url(),
+            "consent_accepted": True,
+        },
+    )
+    assert submit_resp.status_code == 200
+    sub_res = submit_resp.json()
+    assert sub_res["status"] == "signed"
+    assert len(sub_res["signed_sha256"]) == 64
+    assert sub_res["signed_artifact_id"] is not None
+
+    # 6. Verify replay submission is blocked (409 Conflict)
+    replay = client.post(
+        f"/api/esign/public/{token}/submit",
+        json={
+            "values": {},
+            "signer_name": "Dr. Vahid Sahiholnasab",
+            "typed_signature": "Dr. Vahid Sahiholnasab",
+            "consent_accepted": True,
+        },
+    )
+    assert replay.status_code == 409
+
+    # 7. Download signed PDF -> verify 2 pages (flattened application + Audit Certificate) & EvidenceArtifact
+    dl = client.get(f"/api/esign/public/{token}/signed.pdf")
+    assert dl.status_code == 200
+    signed_reader = PdfReader(io.BytesIO(dl.content))
+    assert len(signed_reader.pages) == 2
+    cert_text = signed_reader.pages[1].extract_text() or ""
+    assert "ELECTRONIC SIGNATURE & E&O AUDIT CERTIFICATE" in cert_text
+    assert "Dr. Vahid Sahiholnasab" in cert_text
+
+    db = TestingSessionLocal()
+    try:
+        art = db.query(EvidenceArtifact).filter(EvidenceArtifact.id == sub_res["signed_artifact_id"]).first()
+        assert art is not None
+        assert art.artifact_type == "pdf"
+        assert art.submission_id == sub_id
+    finally:
+        db.close()
+
+    # 8. Voiding a new request makes public link return 410 Gone
+    req2 = client.post(
+        f"/api/esign/submissions/{sub_id}/requests",
+        files={"blank_pdf": ("SPG_Renewal_2026.pdf", blank_pdf_bytes, "application/pdf")},
+        headers=headers,
+    ).json()
+    v_resp = client.post(f"/api/esign/requests/{req2['id']}/void", headers=headers)
+    assert v_resp.status_code == 200
+    assert v_resp.json()["status"] == "voided"
+    gone = client.get(f"/api/esign/public/{req2['token']}")
+    assert gone.status_code == 410

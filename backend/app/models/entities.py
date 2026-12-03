@@ -306,3 +306,46 @@ class InboundEmail(Base):
     user = relationship("User", back_populates="inbound_emails")
     submission = relationship("Submission")
     client = relationship("Client")
+
+
+class SignatureRequest(Base):
+    """
+    Native Sovereign Renewal Fill & Sign (`signature_requests`).
+    Extracts fillable AcroForm fields from any carrier PDF, pre-fills from client profile
+    and prior-year scanned/filled applications via local qwen2.5vl:7b, generates a zero-login
+    client signing link (/sign/{token}), and seals a flattened PDF + E&O Audit Certificate
+    straight into the deal's Immutable Evidence Vault.
+    """
+    __tablename__ = "signature_requests"
+
+    id = Column(Integer, primary_key=True, index=True)
+    token = Column(String(64), unique=True, index=True, nullable=False)
+    submission_id = Column(Integer, ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False, index=True)
+    client_id = Column(Integer, ForeignKey("clients.id", ondelete="CASCADE"), nullable=False, index=True)
+    broker_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(255), nullable=False)
+    signer_name = Column(String(255), nullable=True)
+    signer_email = Column(String(255), nullable=True)
+    signer_position = Column(String(255), nullable=True)
+    broker_note = Column(Text, nullable=True)
+    blank_pdf_path = Column(String(500), nullable=False)
+    blank_pdf_filename = Column(String(255), nullable=False)
+    prior_pdf_path = Column(String(500), nullable=True)
+    fields_schema_json = Column(Text, nullable=False, default="[]")
+    filled_values_json = Column(Text, nullable=True)
+    legal_notice_text = Column(Text, nullable=True)
+    status = Column(String(50), nullable=False, default="draft", index=True)  # draft, sent, viewed, signed, voided, expired
+    signed_pdf_path = Column(String(500), nullable=True)
+    signed_artifact_id = Column(Integer, nullable=True)
+    signed_sha256 = Column(String(64), nullable=True)
+    signer_ip = Column(String(100), nullable=True)
+    signer_user_agent = Column(String(500), nullable=True)
+    viewed_at = Column(DateTime(timezone=True), nullable=True)
+    signed_at = Column(DateTime(timezone=True), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    submission = relationship("Submission")
+    client = relationship("Client")
+    broker = relationship("User")

@@ -13,12 +13,19 @@ import AdminDashboard from './pages/AdminDashboard';
 import Profile from './pages/Profile';
 import PrivacyPolicy from './pages/PrivacyPolicy';
 import TermsOfService from './pages/TermsOfService';
+import ClientSignPage from './pages/ClientSignPage';
 import { authApi } from './api/authApi';
 
 const DEFAULT_TITLE = 'TwinCover — Commercial Policy Verification & Producer Copilot';
 
+function getSignTokenFromPathname(pathname) {
+  const m = (pathname || '').match(/^\/sign\/([^/]+)\/?$/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
 function getPageFromPathname(pathname) {
   const normalized = (pathname || '/').replace(/\/+$/, '') || '/';
+  if (getSignTokenFromPathname(normalized)) return 'public_sign';
   if (normalized === '/privacy' || normalized === '/privacy-policy') return 'privacy';
   if (normalized === '/terms' || normalized === '/terms-of-service') return 'terms';
   return 'home';
@@ -33,7 +40,8 @@ function getPathnameForPage(page) {
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(authApi.isAuthenticated());
   const [currentUser, setCurrentUser] = useState(authApi.getCurrentUser());
-  const [activePage, setActivePage] = useState(() => getPageFromPathname(window.location.pathname)); // 'home' | 'copilot' | 'clients' | 'workspace' | 'client_edit' | 'templates' | 'admin' | 'profile' | 'login' | 'register' | 'privacy' | 'terms'
+  const [activePage, setActivePage] = useState(() => getPageFromPathname(window.location.pathname)); // 'home' | 'copilot' | 'clients' | 'workspace' | 'client_edit' | 'public_sign' | 'templates' | 'admin' | 'profile' | 'login' | 'register' | 'privacy' | 'terms'
+  const [publicSignToken, setPublicSignToken] = useState(() => getSignTokenFromPathname(window.location.pathname));
   const [selectedClientId, setSelectedClientId] = useState(null);
   const [editClientReturnPage, setEditClientReturnPage] = useState('clients');
   const [isHealthModalOpen, setIsHealthModalOpen] = useState(false);
@@ -70,6 +78,7 @@ export default function App() {
     const handlePopState = () => {
       const nextPage = getPageFromPathname(window.location.pathname);
       setActivePage(nextPage);
+      setPublicSignToken(getSignTokenFromPathname(window.location.pathname));
       if (nextPage !== 'workspace') {
         setSelectedClientId(null);
       }
@@ -109,6 +118,10 @@ export default function App() {
     setEditClientReturnPage(returnPage);
     navigateTo('client_edit');
   };
+
+  if (activePage === 'public_sign' && publicSignToken) {
+    return <ClientSignPage token={publicSignToken} />;
+  }
 
   return (
     <div className="app-container" style={{ display: 'flex', flexDirection: 'column' }}>

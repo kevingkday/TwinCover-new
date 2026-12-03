@@ -638,3 +638,93 @@ class IntakeCreateSubmissionRequest(BaseModel):
     title: Optional[str] = None
     specialty_line: str = "general_commercial"
     run_sync: bool = False
+
+
+# ==========================================
+# Native Sovereign Renewal Fill & Sign Schemas
+# ==========================================
+
+class SignatureFieldSchema(BaseModel):
+    name: str
+    label: str
+    field_type: str = "text"  # text, textarea, checkbox, radio, dropdown, signature, date
+    page: int = 1
+    rect: Optional[List[float]] = None
+    options: Optional[List[str]] = None
+    on_value: Optional[str] = None
+    value: Optional[Any] = ""
+    prior_value: Optional[Any] = None
+    source_hint: Optional[str] = None
+    required: bool = False
+    requires_confirmation: bool = False
+    section: str = "Application Details"
+
+
+class SignatureRequestUpdate(BaseModel):
+    title: Optional[str] = None
+    signer_name: Optional[str] = None
+    signer_email: Optional[str] = None
+    signer_position: Optional[str] = None
+    broker_note: Optional[str] = None
+    fields: Optional[List[SignatureFieldSchema]] = None
+    status: Optional[str] = None  # draft or sent
+
+
+class SignatureRequestResponse(BaseModel):
+    id: int
+    token: str
+    submission_id: int
+    client_id: int
+    broker_id: int
+    client_name: Optional[str] = None
+    title: str
+    signer_name: Optional[str] = None
+    signer_email: Optional[str] = None
+    signer_position: Optional[str] = None
+    broker_note: Optional[str] = None
+    blank_pdf_filename: str
+    has_prior_pdf: bool = False
+    is_acroform: bool = True
+    fields: List[SignatureFieldSchema] = []
+    filled_values: Optional[Dict[str, Any]] = None
+    legal_notice_text: Optional[str] = None
+    status: str
+    sign_path: str
+    signed_artifact_id: Optional[int] = None
+    signed_sha256: Optional[str] = None
+    viewed_at: Optional[datetime] = None
+    signed_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class PublicSignaturePageResponse(BaseModel):
+    token: str
+    title: str
+    agency_name: str
+    broker_name: str
+    broker_email: str
+    client_name: str
+    signer_name: Optional[str] = None
+    signer_email: Optional[str] = None
+    signer_position: Optional[str] = None
+    broker_note: Optional[str] = None
+    blank_pdf_filename: str
+    fields: List[SignatureFieldSchema] = []
+    legal_notice_text: Optional[str] = None
+    status: str
+    signed_at: Optional[datetime] = None
+    signed_sha256: Optional[str] = None
+    expires_at: Optional[datetime] = None
+
+
+class PublicSignatureSubmitRequest(BaseModel):
+    values: Dict[str, Any] = {}
+    signer_name: str
+    signer_position: Optional[str] = None
+    signer_email: Optional[str] = None
+    signed_date: Optional[str] = None
+    signature_data_url: Optional[str] = None
+    typed_signature: Optional[str] = None
+    consent_accepted: bool = True

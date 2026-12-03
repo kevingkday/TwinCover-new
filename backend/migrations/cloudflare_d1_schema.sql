@@ -235,3 +235,39 @@ CREATE TABLE IF NOT EXISTS edge_intake_queue (
 
 CREATE INDEX IF NOT EXISTS idx_edge_intake_queue_status ON edge_intake_queue(status);
 CREATE INDEX IF NOT EXISTS idx_edge_intake_queue_created_at ON edge_intake_queue(created_at);
+
+-- 13. Signature Requests Table (Native Sovereign Renewal Fill & Sign)
+CREATE TABLE IF NOT EXISTS signature_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL UNIQUE,
+    submission_id INTEGER NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+    client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    broker_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    signer_name TEXT,
+    signer_email TEXT,
+    signer_position TEXT,
+    broker_note TEXT,
+    blank_pdf_path TEXT NOT NULL,
+    blank_pdf_filename TEXT NOT NULL,
+    prior_pdf_path TEXT,
+    fields_schema_json TEXT NOT NULL DEFAULT '[]',
+    filled_values_json TEXT,
+    legal_notice_text TEXT,
+    status TEXT NOT NULL DEFAULT 'draft',
+    signed_pdf_path TEXT,
+    signed_artifact_id INTEGER,
+    signed_sha256 TEXT,
+    signer_ip TEXT,
+    signer_user_agent TEXT,
+    viewed_at TIMESTAMP,
+    signed_at TIMESTAMP,
+    expires_at TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_signature_requests_token ON signature_requests(token);
+CREATE INDEX IF NOT EXISTS idx_signature_requests_submission_id ON signature_requests(submission_id);
+CREATE INDEX IF NOT EXISTS idx_signature_requests_broker_id ON signature_requests(broker_id);
+CREATE INDEX IF NOT EXISTS idx_signature_requests_status ON signature_requests(status);

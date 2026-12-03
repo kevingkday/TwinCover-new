@@ -34,6 +34,7 @@ import {
   Paperclip,
   UserPlus,
   Pencil,
+  PenTool,
 } from 'lucide-react';
 import { submissionsApi } from '../api/submissionsApi';
 import { intakeApi, downloadIntakeVCard } from '../api/intakeApi';
@@ -42,6 +43,7 @@ import { clientsApi } from '../api/clientsApi';
 import { lettersApi } from '../api/lettersApi';
 import { offlineCaptureQueue } from '../utils/offlineCaptureQueue';
 import GuidedWalkthrough from '../components/GuidedWalkthrough';
+import RenewalSignPanel from '../components/RenewalSignPanel';
 
 const DEFAULT_CHECKLIST_SUB_ITEMS = {
   chk_gen_1: [
@@ -1706,7 +1708,31 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                 <Building2 size={15} />
                 <span>4. Carrier Placement Matrix ({selectedSub.market_placements?.length || 0})</span>
               </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('esign')}
+                className={`btn ${activeTab === 'esign' ? 'btn-primary' : 'btn-ghost'}`}
+                style={{ fontSize: '13px', padding: '8px 16px', borderRadius: '8px 8px 0 0' }}
+              >
+                <PenTool size={15} />
+                <span>5. Renewal Fill &amp; Sign</span>
+              </button>
             </div>
+
+            {/* TAB 5: NATIVE RENEWAL FILL & SIGN */}
+            {activeTab === 'esign' && (
+              <RenewalSignPanel
+                submission={selectedSub}
+                onSubmissionRefresh={async () => {
+                  const refreshed = await submissionsApi.getSubmission(selectedSub.id);
+                  setSelectedSub(refreshed);
+                  setSubmissions((prev) =>
+                    prev.map((s) => (s.id === refreshed.id ? refreshed : s))
+                  );
+                }}
+              />
+            )}
 
             {/* TAB: GUIDED FIELD WALK-THROUGH (WebGPU + MicroNode Fallback) */}
             {activeTab === 'walkthrough' && (
