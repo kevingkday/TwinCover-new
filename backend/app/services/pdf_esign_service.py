@@ -105,11 +105,14 @@ def _classify_field(name: str, label: str, ft: str, rect: Optional[List[float]])
         return "dropdown", "Application Details", requires_conf
 
     # Text fields
-    if "date" in combined and ("sign" in combined or combined.strip() in {"date", "date signed", "application date"}):
+    label_clean = (label or "").strip().lower()
+    if label_clean in {"date", "date signed", "application date"} or ("date" in combined and "sign" in combined):
         return "date", "Applicant Signature & Declaration", False
     if any(k in combined for k in ("position", "title", "print name", "printed name", "signer", "applicant name")):
         return "text", "Applicant Signature & Declaration", False
-    if any(k in combined for k in ("revenue", "payroll", "employee", "subcontractor", "sales", "receipts", "tiv", "limit")):
+    if any(k in combined for k in ("activity (", "% of your total revenue")):
+        return "text", "Underwriting Declarations", False
+    if any(k in combined for k in ("revenue", "payroll", "premises", "manual work", "hazardous work", "employee", "subcontractor", "sales", "receipts", "tiv", "limit")):
         return "text", "Revenue, Payroll & Headcount", False
     if any(k in combined for k in ("insured", "company", "address", "email", "phone", "website", "policy")):
         return "text", "Insured & Account Details", False
@@ -164,6 +167,241 @@ def _build_flat_pdf_fallback_fields() -> List[Dict[str, Any]]:
     ]
 
 
+GENERIC_NAME_REGEX = re.compile(
+    r"^(?:\d+|(?:text|field|checkbox|check_?box|cb|radio|combo|dropdown|txt|fld|sig|date|row|col)[\s_\-]*\d*)$",
+    re.I,
+)
+
+
+def _is_generic_field_name(raw_name: str, tooltip: Optional[str]) -> bool:
+    if tooltip and len(tooltip.strip()) >= 3:
+        return False
+    leaf = (raw_name or "").split(".")[-1].strip()
+    if len(leaf) <= 2:
+        return True
+    return bool(GENERIC_NAME_REGEX.match(leaf))
+
+
+def _extract_page_text_items(page) -> List[Dict[str, Any]]:
+    """Extract positioned text runs `(x, y, text)` from a PDF page for spatial label resolution."""
+    raw_items: List[Dict[str, Any]] = []
+
+    def visitor(text, cm, tm, font_dict, font_size):
+        t = (text or "").strip()
+        if not t:
+            return
+        raw_items.append({
+            "x": float(tm[4]),
+            "y": float(tm[5]),
+            "text": t,
+            "size": float(font_size or 9.0),
+        })
+
+    try:
+        page.extract_text(visitor_text=visitor)
+    except Exception:
+        return []
+
+    # Merge split fragments that sit on the exact same baseline and are very close horizontally
+    raw_items.sort(key=lambda it: (-round(it["y"], 1), it["x"]))
+    merged: List[Dict[str, Any]] = []
+    for it in raw_items:
+        if (
+            merged
+            and abs(merged[-1]["y"] - it["y"]) <= 2.2
+            and it["x"] >= merged[-1]["x"]
+            and (it["x"] - (merged[-1]["x"] + len(merged[-1]["text"]) * (merged[-1]["size"] * 0.48))) < 14.0
+        ):
+            sep = "" if (merged[-1]["text"].endswith(("[", "(", "-")) or it["text"].startswith(("]", ")", ".", ",", "?", ":"))) else " "
+            merged[-1]["text"] = f"{merged[-1]['text']}{sep}{it['text']}".strip()
+        else:
+            merged.append(dict(it))
+    return merged
+
+
+def _clean_row_prefix(text: str) -> str:
+    """Strip trailing currency/percent placeholders and colons from a table row label."""
+    t = re.sub(r"(?:\s*[$%]\s*)+$", "", (text or "").strip())
+    t = t.rstrip(":").strip()
+    return t
+
+
+def _resolve_spatial_labels_for_page(
+    page_widgets: List[Dict[str, Any]],
+    text_items: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Resolve human-readable labels for unnamed/numbered AcroForm widgets (e.g. '1', '2', 'checkbox1')
+    using the exact PDF text coordinates around each widget's /Rect, and merge adjacent Yes/No
+    checkbox pairs into clean single-question Yes/No choice fields.
+    """
+    if not page_widgets or not text_items:
+        return page_widgets
+
+    # Group widgets into horizontal rows by vertical midpoint
+    sorted_w = sorted(
+        page_widgets,
+        key=lambda w: (
+            -round(((w["rect"][1] + w["rect"][3]) / 2.0) / 8.0) if w.get("rect") else 0,
+            w["rect"][0] if w.get("rect") else 0,
+        ),
+    )
+
+    rows: List[List[Dict[str, Any]]] = []
+    for w in sorted_w:
+        if not w.get("rect"):
+            rows.append([w])
+            continue
+        ymid = (w["rect"][1] + w["rect"][3]) / 2.0
+        if rows and rows[-1][0].get("rect"):
+            prev_ymid = (rows[-1][0]["rect"][1] + rows[-1][0]["rect"][3]) / 2.0
+            if abs(ymid - prev_ymid) <= 10.0:
+                rows[-1].append(w)
+                continue
+        rows.append([w])
+
+    for r in rows:
+        r.sort(key=lambda w: w["rect"][0] if w.get("rect") else 0)
+
+    # Track header repeat counts for unlabeled multi-row tables (e.g. Activity Row 1, Row 2, Row 3)
+    unlabeled_col_counts: Dict[str, int] = {}
+    resolved_output: List[Dict[str, Any]] = []
+
+    for row_idx, row in enumerate(rows):
+        if not row[0].get("rect"):
+            resolved_output.extend(row)
+            continue
+
+        row_y_min = min(w["rect"][1] for w in row)
+        row_y_max = max(w["rect"][3] for w in row)
+        row_y_mid = (row_y_min + row_y_max) / 2.0
+        prev_row_y = rows[row_idx - 1][0]["rect"][1] if row_idx > 0 and rows[row_idx - 1][0].get("rect") else row_y_max + 90.0
+
+        # Check for Yes/No checkbox pair on this row
+        if len(row) == 2 and all(w["raw_ft"] == "/Btn" for w in row):
+            w_yes, w_no = row[0], row[1]
+            yes_txt = [
+                t for t in text_items
+                if abs(t["y"] - row_y_mid) <= 9.0
+                and w_yes["rect"][2] - 2 <= t["x"] <= w_yes["rect"][2] + 30
+                and t["text"].strip().lower().startswith("yes")
+            ]
+            no_txt = [
+                t for t in text_items
+                if abs(t["y"] - row_y_mid) <= 9.0
+                and w_no["rect"][2] - 2 <= t["x"] <= w_no["rect"][2] + 30
+                and t["text"].strip().lower().startswith("no")
+            ]
+            if yes_txt and no_txt:
+                # Gather full question text to the left of w_yes (same row + 1 wrapped line below/above)
+                q_lines = [
+                    t for t in text_items
+                    if t["x"] < w_yes["rect"][0] - 10
+                    and (row_y_min - 14.0) <= t["y"] <= (row_y_max + 8.0)
+                    and t["text"].strip().lower() not in {"yes", "no"}
+                ]
+                q_lines.sort(key=lambda t: (-round(t["y"], 1), t["x"]))
+                question_text = " ".join(t["text"].strip() for t in q_lines).strip()
+                question_text = re.sub(r"\s+", " ", question_text)
+                if not question_text:
+                    question_text = f"{w_yes['label']} (Yes / No)"
+
+                merged_val = ""
+                if w_yes.get("value") is True:
+                    merged_val = "Yes"
+                elif w_no.get("value") is True:
+                    merged_val = "No"
+
+                merged_entry = {
+                    **w_yes,
+                    "name": f"{w_yes['name']}__{w_no['name']}",
+                    "label": question_text,
+                    "field_type": "radio",
+                    "options": ["Yes", "No"],
+                    "value": merged_val,
+                    "requires_confirmation": True,
+                    "section": "Underwriting Declarations",
+                    "widget_rects": {
+                        "Yes": {"page": w_yes["page"], "rect": w_yes["rect"]},
+                        "No": {"page": w_no["page"], "rect": w_no["rect"]},
+                    },
+                }
+                resolved_output.append(merged_entry)
+                continue
+
+        # Collect text items on the same horizontal band as this row
+        same_row_texts = [
+            t for t in text_items
+            if (row_y_min - 5.0) <= t["y"] <= (row_y_max + 5.0)
+            and t["text"].strip() not in {"$", "%"}
+        ]
+        same_row_texts.sort(key=lambda t: t["x"])
+
+        # Check for inline multi-colon labels on this row (e.g. "Signature of Applicant: Position:" or "Please state the number of: Employees: Subcontractors:")
+        inline_colon_parts: List[str] = []
+        if same_row_texts and len(row) >= 2:
+            combined_row_str = " ".join(t["text"] for t in same_row_texts)
+            if combined_row_str.count(":") >= len(row):
+                parts = [p.strip() for p in combined_row_str.split(":") if p.strip()]
+                if len(parts) == len(row) + 1 and parts[0].lower().startswith(("please state", "state the", "enter")):
+                    parts = parts[1:]
+                if len(parts) == len(row):
+                    inline_colon_parts = parts
+
+        if inline_colon_parts:
+            for w, seg_label in zip(row, inline_colon_parts):
+                if w.get("is_generic"):
+                    w["label"] = seg_label
+            resolved_output.extend(row)
+            continue
+
+        # Left-side row label (strictly to the left of the first widget)
+        left_texts = [t for t in same_row_texts if t["x"] < row[0]["rect"][0] - 4]
+        row_label = _clean_row_prefix(" ".join(t["text"] for t in left_texts)) if left_texts else ""
+
+        # For each widget on the row, find column header above (if multi-column row or table)
+        for w in row:
+            if not w.get("is_generic"):
+                resolved_output.append(w)
+                continue
+
+            x0, y0, x1, y1 = w["rect"]
+            xmid = (x0 + x1) / 2.0
+
+            if len(row) == 1 and row_label:
+                w["label"] = row_label
+                resolved_output.append(w)
+                continue
+
+            # Search upward for the nearest column header centered/aligned over this widget
+            # Limit search window to 95pt above the widget (handles 2-row and 3-row tables cleanly)
+            header_candidates = [
+                t for t in text_items
+                if y1 + 2.0 <= t["y"] <= y1 + 95.0
+                and t["text"].strip() not in {"$", "%", "Yes", "No"}
+                and len(t["text"].strip()) <= 45
+                and not t["text"].strip().lower().startswith(("please ", "if ", "have ", "are "))
+                and (x0 - 25.0) <= (t["x"] + len(t["text"]) * 2.2) <= (x1 + 25.0)
+            ]
+            # Prefer headers closest vertically above the widget
+            header_candidates.sort(key=lambda t: (t["y"] - y1, abs((t["x"] + len(t["text"]) * 2.2) - xmid)))
+            col_header = _clean_row_prefix(header_candidates[0]["text"]) if header_candidates else ""
+
+            if row_label and col_header:
+                label_text = f"{row_label} — {col_header}"
+                if any(k in label_text.lower() for k in ("non-manual work", "manual work", "hazardous work")) and "payroll" not in label_text.lower():
+                    label_text = f"Annual Payroll: {label_text}"
+                w["label"] = label_text
+            elif col_header:
+                unlabeled_col_counts[col_header] = unlabeled_col_counts.get(col_header, 0) + 1
+                w["label"] = f"{col_header} (Row {unlabeled_col_counts[col_header]})"
+            elif row_label:
+                w["label"] = row_label
+            resolved_output.append(w)
+
+    return resolved_output
+
+
 class PdfEsignService:
     """
     Sovereign AcroForm PDF parser, prior-year AI pre-fill mapper,
@@ -186,7 +424,9 @@ class PdfEsignService:
             if not annots:
                 continue
             annot_list = _deref(annots) or []
-            for annot_ref in annot_list:
+            page_widgets: List[Dict[str, Any]] = []
+
+            for w_idx, annot_ref in enumerate(annot_list):
                 annot = _deref(annot_ref)
                 if not annot or not hasattr(annot, "get"):
                     continue
@@ -199,14 +439,18 @@ class PdfEsignService:
                 if ft == "/Btn" and (ff & (1 << 16)):
                     continue
 
+                raw_rect = _deref(annot.get("/Rect"))
+                rect = [round(float(x), 2) for x in raw_rect] if raw_rect and len(raw_rect) == 4 else None
+
                 field_name = _get_full_field_name(annot)
                 if not field_name:
-                    continue
+                    if rect:
+                        field_name = f"field_p{page_idx + 1}_{int(rect[0])}_{int(rect[1])}"
+                    else:
+                        field_name = f"field_p{page_idx + 1}_{w_idx}"
 
                 tooltip = _get_inherited_attr(annot, "/TU")
                 tooltip_str = str(tooltip).strip() if tooltip else None
-                raw_rect = _deref(annot.get("/Rect"))
-                rect = [round(float(x), 2) for x in raw_rect] if raw_rect and len(raw_rect) == 4 else None
 
                 # Determine checkbox/radio "on" state name from /AP /N
                 on_value = "Yes"
@@ -258,32 +502,55 @@ class PdfEsignService:
                         existing.setdefault("widget_rects", {})[on_value] = {"page": page_idx + 1, "rect": rect}
                     continue
 
+                is_generic = _is_generic_field_name(field_name, tooltip_str)
                 label = _humanize_field_label(field_name, tooltip_str)
-                field_type, section, requires_conf = _classify_field(field_name, label, ft, rect)
-                if is_radio:
-                    field_type = "radio"
-                    options = [on_value]
-
                 has_prefill = bool(current_val) if not isinstance(current_val, bool) else current_val
                 entry: Dict[str, Any] = {
                     "name": field_name,
                     "label": label,
-                    "field_type": field_type,
+                    "raw_ft": ft,
+                    "is_generic": is_generic,
+                    "is_radio": is_radio,
+                    "field_type": "radio" if is_radio else "text",
                     "page": page_idx + 1,
                     "rect": rect,
-                    "options": options,
+                    "options": [on_value] if is_radio else options,
                     "on_value": on_value if ft == "/Btn" else None,
                     "value": current_val,
                     "prior_value": None,
                     "source_hint": "Pre-filled on blank PDF" if has_prefill else None,
-                    "required": field_type == "signature" or ("insured" in label.lower()),
-                    "requires_confirmation": requires_conf,
-                    "section": section,
+                    "required": False,
+                    "requires_confirmation": False,
+                    "section": "Application Details",
                 }
                 if is_radio and rect:
                     entry["widget_rects"] = {on_value: {"page": page_idx + 1, "rect": rect}}
 
                 seen_names[field_name] = entry
+                page_widgets.append(entry)
+
+            # Resolve spatial labels from printed PDF text & merge Yes/No checkbox pairs
+            text_items = _extract_page_text_items(page)
+            resolved_page_widgets = _resolve_spatial_labels_for_page(page_widgets, text_items)
+
+            for entry in resolved_page_widgets:
+                ft = entry.pop("raw_ft", "/Tx")
+                entry.pop("is_generic", None)
+                is_radio_orig = entry.pop("is_radio", False)
+                if entry.get("field_type") != "radio":
+                    field_type, section, requires_conf = _classify_field(
+                        entry["name"], entry["label"], ft, entry.get("rect")
+                    )
+                    if is_radio_orig:
+                        field_type = "radio"
+                    entry["field_type"] = field_type
+                    entry["section"] = section
+                    entry["requires_confirmation"] = requires_conf
+                entry["required"] = (
+                    entry["field_type"] == "signature"
+                    or entry["requires_confirmation"]
+                    or ("insured" in entry["label"].lower())
+                )
                 extracted.append(entry)
 
         if not extracted:
@@ -335,19 +602,30 @@ class PdfEsignService:
                 images = list(getattr(page, "images", []) or [])
                 if not images:
                     continue
-                # Pick the largest embedded image on the page (the full scan)
+                # Pick the largest embedded image on the page (the full scan) and downscale for fast vision OCR
                 images.sort(key=lambda im: len(im.data or b""), reverse=True)
                 img_bytes = images[0].data
                 if not img_bytes:
                     continue
+                try:
+                    pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                    pil_img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+                    out_buf = io.BytesIO()
+                    pil_img.save(out_buf, format="JPEG", quality=82, optimize=True)
+                    img_bytes = out_buf.getvalue()
+                except Exception as resize_exc:
+                    logger.warning(f"Prior PDF image downscale fallback: {resize_exc}")
+
                 b64 = base64.b64encode(img_bytes).decode("ascii")
                 prompt = (
                     "Read this scanned Canadian commercial insurance renewal application carefully, "
-                    "including ALL handwritten numbers, revenue figures, payroll figures, checked Yes/No boxes, "
+                    "including ALL handwritten numbers, revenue figures (Domestic, USA, Other Territory for both Last complete financial year and Current financial year estimate), "
+                    "annual payroll figures (Non-Manual, Manual, Hazardous for At your premises and Away from your premises), "
+                    "number of employees/subcontractors, checked Yes/No boxes, activity changes, "
                     "named insured, position/title, printed name, and date. "
-                    "Return a clear structured list of every label and its exact value."
+                    "Return a clear structured list of every row/column label and its exact handwritten or printed value."
                 )
-                async with httpx.AsyncClient(timeout=45.0, headers=ollama_client._cf_headers()) as client:
+                async with httpx.AsyncClient(timeout=90.0, headers=ollama_client._get_headers()) as client:
                     resp = await client.post(
                         f"{settings.OLLAMA_BASE_URL.rstrip('/')}/api/generate",
                         json={
@@ -541,12 +819,12 @@ Return ONLY the JSON object."""
                     ftype = f.get("field_type", "text")
                     val = submitted_values.get(fname, f.get("value", ""))
 
-                    # Auto-fill signer name / position / date fields if empty
+                    # Always stamp confirmed signer name / position / date on Applicant Signature & Declaration fields
                     low = f"{fname} {f.get('label', '')}".lower()
-                    if ftype == "date" and not val:
+                    if ftype == "date" and signed_date:
                         val = signed_date
-                    elif ftype == "text" and not val:
-                        if any(k in low for k in ("print name", "printed name")) and signer_name:
+                    elif f.get("section") == "Applicant Signature & Declaration" and ftype == "text":
+                        if any(k in low for k in ("print name", "printed name", "applicant name")) and signer_name:
                             val = signer_name
                         elif "position" in low and signer_position:
                             val = signer_position

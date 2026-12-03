@@ -203,8 +203,11 @@ export default function ClientSignPage({ token }) {
     );
   }
 
-  // Group non-signature/date form fields by section
-  const editableFields = (data.fields || []).filter((f) => f.field_type !== 'signature');
+  // Group form fields by section, excluding signature/position/printed-name/date fields
+  // which are captured in the dedicated Declaration & Electronic Signature card below.
+  const editableFields = (data.fields || []).filter(
+    (f) => f.field_type !== 'signature' && f.section !== 'Applicant Signature & Declaration'
+  );
   const sectionsOrder = [];
   const sectionsMap = {};
   for (const f of editableFields) {
