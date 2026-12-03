@@ -33,16 +33,10 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
 
   // Upload form state
   const [blankPdf, setBlankPdf] = useState(null);
-  const [priorPdf, setPriorPdf] = useState(null);
-  const [priorArtifactId, setPriorArtifactId] = useState('');
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
   const [copiedKey, setCopiedKey] = useState(null);
-
-  const pdfVaultArtifacts = (submission?.evidence_artifacts || []).filter(
-    (a) => a.artifact_type === 'pdf'
-  );
 
   const loadRequests = async () => {
     if (!submission?.id) return;
@@ -106,12 +100,8 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     try {
       const created = await esignApi.createRequest(submission.id, {
         blankPdf,
-        priorPdf,
-        priorArtifactId: !priorPdf && priorArtifactId ? Number(priorArtifactId) : null,
       });
       setBlankPdf(null);
-      setPriorPdf(null);
-      setPriorArtifactId('');
       await loadRequests();
       syncSelectedRequest(created);
     } catch (err) {
@@ -180,12 +170,12 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                 Pre-Filled Client Renewal &amp; Sovereign E-Sign
               </h3>
               <p style={{ fontSize: '12.5px', color: '#64748B', margin: '2px 0 0 0' }}>
-                Drop in this year&apos;s blank carrier PDF (+ optional last year&apos;s filled/scanned PDF). TwinCover pre-fills fields with local Qwen2.5-VL and generates a zero-login signing link.
+                Upload any blank carrier renewal PDF. TwinCover extracts all labeled form fields, auto-fills from your saved client history, lets you enter/edit values once, and generates a zero-login client signing link.
               </p>
             </div>
           </div>
           <span className="badge badge-verified" style={{ fontSize: '11px' }}>
-            $0/mo • PAdES-Style SHA-256 Audit Seal
+            $0/mo • Saved to DB + SHA-256 Audit Seal
           </span>
         </div>
 
@@ -196,61 +186,32 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
           </div>
         )}
 
-        <form onSubmit={handleCreate}>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '14px', marginBottom: '14px' }}>
-            <div style={{ padding: '12px', borderRadius: '10px', background: '#F8FAFC', border: '1px dashed #93C5FD' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: 700, color: '#0F172A', marginBottom: '6px' }}>
-                1. Blank Renewal / Application PDF *
-              </label>
-              <input
-                type="file"
-                accept=".pdf,application/pdf"
-                onChange={(e) => setBlankPdf(e.target.files?.[0] || null)}
-                style={{ fontSize: '12px', width: '100%' }}
-              />
-              {blankPdf && (
-                <div style={{ fontSize: '11.5px', color: '#1D4ED8', marginTop: '4px', fontWeight: 600 }}>
-                  Selected: {blankPdf.name}
-                </div>
-              )}
-            </div>
-
-            <div style={{ padding: '12px', borderRadius: '10px', background: '#F8FAFC', border: '1px dashed #CBD5E1' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: 700, color: '#0F172A', marginBottom: '6px' }}>
-                2. Last Year&apos;s Filled / Scanned PDF (Optional AI Pre-Fill)
-              </label>
-              <input
-                type="file"
-                accept=".pdf,application/pdf"
-                onChange={(e) => setPriorPdf(e.target.files?.[0] || null)}
-                style={{ fontSize: '12px', width: '100%' }}
-              />
-              {!priorPdf && pdfVaultArtifacts.length > 0 && (
-                <select
-                  className="form-select"
-                  value={priorArtifactId}
-                  onChange={(e) => setPriorArtifactId(e.target.value)}
-                  style={{ marginTop: '6px', fontSize: '11.5px', padding: '5px 8px' }}
-                >
-                  <option value="">Or pick a PDF from Evidence Vault...</option>
-                  {pdfVaultArtifacts.map((art) => (
-                    <option key={art.id} value={String(art.id)}>
-                      art_{art.id}: {art.metadata_json?.original_filename || 'Vault PDF'}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
+        <form onSubmit={handleCreate} style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+          <div style={{ flex: 1, minWidth: '280px', padding: '12px 14px', borderRadius: '10px', background: '#F8FAFC', border: '1px dashed #93C5FD' }}>
+            <label style={{ display: 'block', fontSize: '12px', fontWeight: 700, color: '#0F172A', marginBottom: '6px' }}>
+              Upload Blank Renewal / Application PDF *
+            </label>
+            <input
+              type="file"
+              accept=".pdf,application/pdf"
+              onChange={(e) => setBlankPdf(e.target.files?.[0] || null)}
+              style={{ fontSize: '12.5px', width: '100%' }}
+            />
+            {blankPdf && (
+              <div style={{ fontSize: '11.5px', color: '#1D4ED8', marginTop: '4px', fontWeight: 600 }}>
+                Selected: {blankPdf.name}
+              </div>
+            )}
           </div>
 
           <button
             type="submit"
             disabled={creating || !blankPdf}
             className="btn btn-primary"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '11px 18px' }}
           >
             <Sparkles size={15} />
-            <span>{creating ? 'Extracting PDF Fields & Pre-Filling (Qwen2.5-VL)...' : 'Extract Form & Pre-Fill for Client'}</span>
+            <span>{creating ? 'Extracting PDF Form Fields...' : 'Extract Form Fields'}</span>
           </button>
         </form>
       </div>
@@ -371,52 +332,105 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
             />
           </div>
 
-          {/* Pre-Filled PDF Fields Table */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' }}>
-            {editableFields
-              .filter((f) => f.field_type !== 'signature')
-              .map((field, idx) => (
-                <div key={field.name} style={{ padding: '8px 10px', borderRadius: '8px', background: '#F8FAFC', border: '1px solid #E2E8F0' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '6px', marginBottom: '4px' }}>
-                    <label style={{ fontSize: '11.5px', fontWeight: 700, color: '#334155' }}>
-                      {field.label}
-                    </label>
-                    {field.source_hint && (
-                      <span style={{ fontSize: '10px', color: '#2563EB', fontWeight: 600 }}>{field.source_hint}</span>
-                    )}
+          {/* Pre-Filled PDF Fields Grouped by Section */}
+          {(() => {
+            const visibleFields = editableFields.filter((f) => f.field_type !== 'signature');
+            const secOrder = [];
+            const secMap = {};
+            for (const f of visibleFields) {
+              const s = f.section || 'Application Details';
+              if (!secMap[s]) {
+                secMap[s] = [];
+                secOrder.push(s);
+              }
+              secMap[s].push(f);
+            }
+            return (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                {secOrder.map((secName) => (
+                  <div key={secName}>
+                    <div style={{ fontSize: '12.5px', fontWeight: 800, color: '#0F172A', marginBottom: '8px', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                      {secName}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' }}>
+                      {secMap[secName].map((field) => {
+                        const isWide = field.field_type === 'radio' || field.field_type === 'textarea' || field.label.length > 48;
+                        return (
+                          <div
+                            key={field.name}
+                            style={{
+                              gridColumn: isWide ? '1 / -1' : 'auto',
+                              padding: '9px 11px',
+                              borderRadius: '8px',
+                              background: field.requires_confirmation ? '#FFFBEB' : '#F8FAFC',
+                              border: `1px solid ${field.requires_confirmation ? '#FDE68A' : '#E2E8F0'}`,
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '6px', marginBottom: '5px', flexWrap: 'wrap' }}>
+                              <label style={{ fontSize: '12px', fontWeight: 700, color: '#1E293B' }}>
+                                {field.label}
+                              </label>
+                              {field.source_hint && (
+                                <span style={{ fontSize: '10px', color: '#2563EB', fontWeight: 600 }}>{field.source_hint}</span>
+                              )}
+                            </div>
+                            {field.field_type === 'checkbox' ? (
+                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(field.value)}
+                                  onChange={(e) => {
+                                    const next = [...editableFields];
+                                    const realIdx = next.findIndex((x) => x.name === field.name);
+                                    if (realIdx >= 0) next[realIdx] = { ...next[realIdx], value: e.target.checked };
+                                    setEditableFields(next);
+                                  }}
+                                />
+                                <span>{Boolean(field.value) ? 'Checked' : 'Unchecked (client confirms)'}</span>
+                              </label>
+                            ) : field.field_type === 'radio' || field.field_type === 'dropdown' ? (
+                              <select
+                                className="form-select"
+                                style={{ fontSize: '12px', padding: '5px 8px' }}
+                                value={field.value ?? ''}
+                                onChange={(e) => {
+                                  const next = [...editableFields];
+                                  const realIdx = next.findIndex((x) => x.name === field.name);
+                                  if (realIdx >= 0) next[realIdx] = { ...next[realIdx], value: e.target.value };
+                                  setEditableFields(next);
+                                }}
+                              >
+                                <option value="">Leave blank (client confirms Yes/No)</option>
+                                {(field.options || ['Yes', 'No']).map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type="text"
+                                className="form-input"
+                                style={{ fontSize: '12.5px', padding: '6px 9px' }}
+                                value={field.value ?? ''}
+                                onChange={(e) => {
+                                  const next = [...editableFields];
+                                  const realIdx = next.findIndex((x) => x.name === field.name);
+                                  if (realIdx >= 0) next[realIdx] = { ...next[realIdx], value: e.target.value };
+                                  setEditableFields(next);
+                                }}
+                                placeholder={field.requires_confirmation ? 'Left blank for client confirmation' : 'Enter value to pre-fill...'}
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                  {field.field_type === 'checkbox' ? (
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
-                      <input
-                        type="checkbox"
-                        checked={Boolean(field.value)}
-                        onChange={(e) => {
-                          const next = [...editableFields];
-                          const realIdx = next.findIndex((x) => x.name === field.name);
-                          if (realIdx >= 0) next[realIdx] = { ...next[realIdx], value: e.target.checked };
-                          setEditableFields(next);
-                        }}
-                      />
-                      <span>{Boolean(field.value) ? 'Checked' : 'Unchecked (client confirms)'}</span>
-                    </label>
-                  ) : (
-                    <input
-                      type="text"
-                      className="form-input"
-                      style={{ fontSize: '12px', padding: '5px 8px' }}
-                      value={field.value ?? ''}
-                      onChange={(e) => {
-                        const next = [...editableFields];
-                        const realIdx = next.findIndex((x) => x.name === field.name);
-                        if (realIdx >= 0) next[realIdx] = { ...next[realIdx], value: e.target.value };
-                        setEditableFields(next);
-                      }}
-                      placeholder={field.requires_confirmation ? 'Left blank for client confirmation' : 'Enter pre-fill value...'}
-                    />
-                  )}
-                </div>
-              ))}
-          </div>
+                ))}
+              </div>
+            );
+          })()}
         </div>
       )}
 

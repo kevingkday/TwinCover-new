@@ -289,12 +289,18 @@ def test_full_native_renewal_fill_and_sign_lifecycle(client: TestClient):
     finally:
         db.close()
 
-    # 8. Voiding a new request makes public link return 410 Gone
+    # 8. Uploading a blank PDF next year (NO prior PDF) auto-fills from saved DB history
     req2 = client.post(
         f"/api/esign/submissions/{sub_id}/requests",
-        files={"blank_pdf": ("SPG_Renewal_2026.pdf", blank_pdf_bytes, "application/pdf")},
+        files={"blank_pdf": ("SPG_Renewal_2027.pdf", blank_pdf_bytes, "application/pdf")},
         headers=headers,
     ).json()
+    req2_fields = {f["name"]: f for f in req2["fields"]}
+    assert req2_fields["Domestic_Revenue_Last"]["value"] == "750,000"
+    assert req2_fields["Manual_Payroll"]["value"] == "185,000"
+    assert req2_fields["Domestic_Revenue_Last"]["source_hint"] == "Saved from prior application"
+
+    # 9. Voiding a new request makes public link return 410 Gone
     v_resp = client.post(f"/api/esign/requests/{req2['id']}/void", headers=headers)
     assert v_resp.status_code == 200
     assert v_resp.json()["status"] == "voided"

@@ -650,10 +650,14 @@ class PdfEsignService:
         fields: List[Dict[str, Any]],
         client_obj: Any,
         prior_pdf_bytes: Optional[bytes] = None,
+        prior_saved_values: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Pre-fill blank PDF fields from the Client record and (optionally) a prior-year
-        filled or handwritten scanned application via local sovereign qwen2.5vl:7b.
+        Instantly pre-fill blank PDF fields from:
+        1. Values already pre-typed on the blank PDF (preserved as-is).
+        2. The Client record (name, address, email, phone, primary contact).
+        3. The client's previously saved/signed applications in the database (exact/normalized label match),
+           so once entered once, future renewals auto-populate instantaneously with zero OCR.
         """
         # 1. Deterministic Client Profile pre-fill (only for empty fields)
         if client_obj:
@@ -678,43 +682,59 @@ class PdfEsignService:
                         f["value"] = client_obj.primary_contact
                         f["source_hint"] = "Client profile"
 
-        # 2. Prior-Year PDF AI Mapping (handles both digital and handwritten scanned PDFs)
+        # 2. Instant DB History pre-fill from client's prior saved/signed applications (no OCR)
+        if prior_saved_values:
+            norm_saved = {
+                re.sub(r"[^a-z0-9]+", " ", str(k).lower()).strip(): v
+                for k, v in prior_saved_values.items()
+                if v not in (None, "", False)
+            }
+            for f in fields:
+                if f["field_type"] in ("signature", "date") or f.get("requires_confirmation"):
+                    continue
+                if f.get("value"):
+                    continue
+                norm_label = re.sub(r"[^a-z0-9]+", " ", str(f.get("label") or "").lower()).strip()
+                norm_name = re.sub(r"[^a-z0-9]+", " ", str(f.get("name") or "").lower()).strip()
+                matched_val = norm_saved.get(norm_label) or norm_saved.get(norm_name)
+                if matched_val not in (None, "", False):
+                    f["value"] = matched_val
+                    f["prior_value"] = matched_val
+                    f["source_hint"] = "Saved from prior application"
+
+        # 3. Optional digital-text prior PDF mapping (only when embedded text is present; skips slow handwriting OCR)
         if prior_pdf_bytes:
-            prior_text = await self._extract_prior_pdf_content(prior_pdf_bytes)
-            if prior_text:
+            reader = PdfReader(io.BytesIO(prior_pdf_bytes))
+            text_parts = []
+            for p in reader.pages[:4]:
+                try:
+                    t = (p.extract_text() or "").strip()
+                    if t:
+                        text_parts.append(t)
+                except Exception:
+                    pass
+            prior_text = "\n\n".join(text_parts).strip()
+            if len(prior_text) >= 40:
                 mappable_fields = [
                     {
                         "name": f["name"],
                         "label": f["label"],
                         "field_type": f["field_type"],
                         "current_value": f.get("value"),
-                        "requires_confirmation": f.get("requires_confirmation", False),
                     }
                     for f in fields
-                    if f["field_type"] not in ("signature", "date")
+                    if f["field_type"] not in ("signature", "date") and not f.get("requires_confirmation")
                 ]
-                prompt = f"""You are a commercial insurance assistant mapping values from LAST YEAR's renewal application onto THIS YEAR's blank renewal form fields.
-
-Rules:
-1. Return ONLY valid JSON: an object mapping exact `name` -> string or boolean value.
-2. Year-over-year roll-forward: If last year's form has a "Current financial year (estimate)" revenue figure, suggest it for this year's "Last complete financial year" revenue field. Leave this year's "Current financial year (estimate)" blank or carry over as a starting estimate ONLY if clearly helpful.
-3. Preserve already-filled non-empty values on the blank form (do not overwrite them).
-4. For underwriting declaration checkboxes/questions (claims awareness, significant business changes, property changes), DO NOT auto-check "No" or "Yes" — omit them so the insured explicitly confirms them this year.
-5. Do not invent values not present in the prior-year application.
-
-Target Blank Form Fields:
-{json.dumps(mappable_fields, indent=2)}
-
-Last Year's Application Content:
-\"\"\"
-{prior_text[:6000]}
-\"\"\"
-
-Return ONLY the JSON object."""
+                prompt = (
+                    "Map values from the prior digital application text onto the target blank form fields. "
+                    "Return ONLY a JSON object mapping exact `name` -> string value. Do not invent values.\n\n"
+                    f"Target Fields:\n{json.dumps(mappable_fields, indent=2)}\n\n"
+                    f"Prior Application Text:\n{prior_text[:5000]}"
+                )
                 llm_raw = await ollama_client.generate(
                     prompt=prompt,
                     system="You output strict JSON only with no markdown fences.",
-                    timeout=45.0,
+                    timeout=30.0,
                 )
                 if llm_raw:
                     try:
@@ -724,19 +744,15 @@ Return ONLY the JSON object."""
                             mapped = json.loads(match_obj.group(0))
                             if isinstance(mapped, dict):
                                 for f in fields:
-                                    if f["field_type"] in ("signature", "date"):
-                                        continue
-                                    if f.get("requires_confirmation"):
-                                        continue
-                                    if f.get("value"):
+                                    if f["field_type"] in ("signature", "date") or f.get("requires_confirmation") or f.get("value"):
                                         continue
                                     new_val = mapped.get(f["name"])
                                     if new_val is not None and str(new_val).strip() != "":
                                         f["value"] = new_val
                                         f["prior_value"] = new_val
-                                        f["source_hint"] = "Carried from prior-year renewal — verify"
+                                        f["source_hint"] = "Carried from prior PDF — verify"
                     except Exception as exc:
-                        logger.warning(f"Prior-year JSON mapping parse skipped: {exc}")
+                        logger.warning(f"Prior PDF JSON mapping parse skipped: {exc}")
 
         return fields
 

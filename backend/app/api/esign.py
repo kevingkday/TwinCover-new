@@ -194,11 +194,37 @@ async def create_signature_request(
     # 1. Extract AcroForm fields & legal notice from the blank PDF
     fields_schema, _is_acroform, legal_notice = pdf_esign_service.extract_acroform_fields(blank_bytes)
 
-    # 2. Pre-fill from Client profile + optional prior-year PDF via local qwen2.5vl:7b
+    # 2. Collect saved values from this client's most recent signed/saved applications in DB
+    prior_saved_values: Dict[str, Any] = {}
+    prior_reqs = (
+        db.query(SignatureRequest)
+        .filter(
+            SignatureRequest.client_id == sub.client_id,
+            SignatureRequest.broker_id == current_user.id,
+            SignatureRequest.status.in_(["signed", "sent", "viewed", "draft"]),
+        )
+        .order_by(SignatureRequest.signed_at.desc(), SignatureRequest.updated_at.desc())
+        .limit(5)
+        .all()
+    )
+    for pr in prior_reqs:
+        try:
+            pr_fields = json.loads(pr.fields_schema_json or "[]")
+            pr_filled = json.loads(pr.filled_values_json or "{}") if pr.filled_values_json else {}
+            for pf in pr_fields:
+                lbl = pf.get("label") or pf.get("name")
+                val = pr_filled.get(pf.get("name"), pf.get("value"))
+                if lbl and val not in (None, "", False) and lbl not in prior_saved_values:
+                    prior_saved_values[lbl] = val
+        except Exception:
+            pass
+
+    # 3. Pre-fill from Client profile + saved DB history (+ optional digital prior PDF)
     fields_schema = await pdf_esign_service.prefill_fields(
         fields=fields_schema,
         client_obj=client_obj,
         prior_pdf_bytes=prior_bytes,
+        prior_saved_values=prior_saved_values,
     )
 
     # 3. Infer default signer_name / signer_position / signer_email from pre-filled fields or client record
