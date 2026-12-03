@@ -1,14 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { Plus, Search, Building2, User, ArrowRight, CheckCircle2, Clock, FileText, AlertCircle, X, Pencil, MapPin } from 'lucide-react';
 import { clientsApi } from '../api/clientsApi';
-import ClientEditModal from '../components/ClientEditModal';
 
-export default function ClientsList({ onSelectClient }) {
+export default function ClientsList({ onSelectClient, onEditClient }) {
   const [clients, setClients] = useState([]);
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [editingClient, setEditingClient] = useState(null);
   const [newClient, setNewClient] = useState({
     name: '',
     account_number: '',
@@ -250,7 +248,7 @@ export default function ClientsList({ onSelectClient }) {
                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                       <button
                         type="button"
-                        onClick={() => setEditingClient(c)}
+                        onClick={() => onEditClient && onEditClient(c.id)}
                         className="btn btn-secondary btn-sm"
                         style={{ gap: '5px' }}
                         title="Edit client name, address, contact, email & notes"
@@ -401,15 +399,6 @@ export default function ClientsList({ onSelectClient }) {
           </div>
         </div>
       )}
-
-      <ClientEditModal
-        client={editingClient}
-        isOpen={Boolean(editingClient)}
-        onClose={() => setEditingClient(null)}
-        onSaved={(updated) => {
-          setClients((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-        }}
-      />
     </div>
   );
 }

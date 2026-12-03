@@ -42,7 +42,6 @@ import { clientsApi } from '../api/clientsApi';
 import { lettersApi } from '../api/lettersApi';
 import { offlineCaptureQueue } from '../utils/offlineCaptureQueue';
 import GuidedWalkthrough from '../components/GuidedWalkthrough';
-import ClientEditModal from '../components/ClientEditModal';
 
 const DEFAULT_CHECKLIST_SUB_ITEMS = {
   chk_gen_1: [
@@ -188,7 +187,7 @@ export const PIPELINE_STAGES = [
   { key: 'bound', label: '7. Bound' },
 ];
 
-export default function ProducerCopilot({ initialClientId = null }) {
+export default function ProducerCopilot({ initialClientId = null, onEditClient }) {
   const [submissions, setSubmissions] = useState([]);
   const [clients, setClients] = useState([]);
   const [selectedSub, setSelectedSub] = useState(null);
@@ -287,7 +286,6 @@ export default function ProducerCopilot({ initialClientId = null }) {
   const [copiedInboxEmail, setCopiedInboxEmail] = useState(false);
   const [expandedEmailArtifacts, setExpandedEmailArtifacts] = useState({});
   const [newSubFromEmailId, setNewSubFromEmailId] = useState(null);
-  const [editingClientObj, setEditingClientObj] = useState(null);
   const [newSubFromEmailForm, setNewSubFromEmailForm] = useState({
     client_name: '',
     contact_email: '',
@@ -1461,14 +1459,7 @@ export default function ProducerCopilot({ initialClientId = null }) {
                       </span>
                       <button
                         type="button"
-                        onClick={async () => {
-                          try {
-                            const fullClient = await clientsApi.getClient(selectedSub.client_id);
-                            setEditingClientObj(fullClient);
-                          } catch (err) {
-                            alert('Unable to load client details: ' + (err.message || err));
-                          }
-                        }}
+                        onClick={() => onEditClient && onEditClient(selectedSub.client_id)}
                         title="Edit client name, address, contact, email & notes"
                         style={{
                           display: 'inline-flex',
@@ -4201,23 +4192,6 @@ export default function ProducerCopilot({ initialClientId = null }) {
           </div>
         </div>
       )}
-
-      <ClientEditModal
-        client={editingClientObj}
-        isOpen={Boolean(editingClientObj)}
-        onClose={() => setEditingClientObj(null)}
-        onSaved={(updatedClient) => {
-          setClients((prev) => prev.map((c) => (c.id === updatedClient.id ? updatedClient : c)));
-          setSubmissions((prev) =>
-            prev.map((s) =>
-              s.client_id === updatedClient.id ? { ...s, client_name: updatedClient.name } : s
-            )
-          );
-          if (selectedSub && selectedSub.client_id === updatedClient.id) {
-            setSelectedSub((prev) => (prev ? { ...prev, client_name: updatedClient.name } : prev));
-          }
-        }}
-      />
     </div>
   );
 }

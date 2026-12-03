@@ -12,9 +12,8 @@ import DragDropUpload, { getDocTypeMeta } from '../components/DragDropUpload';
 import SideBySideReview from '../components/SideBySideReview';
 import LetterGenerator from '../components/LetterGenerator';
 import ClientRagDrawer from '../components/ClientRagDrawer';
-import ClientEditModal from '../components/ClientEditModal';
 
-export default function ClientWorkspace({ clientId, onBack }) {
+export default function ClientWorkspace({ clientId, onBack, onEditClient }) {
   const [client, setClient] = useState(null);
   const [policies, setPolicies] = useState([]);
   const [submissions, setSubmissions] = useState([]);
@@ -22,7 +21,6 @@ export default function ClientWorkspace({ clientId, onBack }) {
   const [activeTab, setActiveTab] = useState('intake'); // 'intake' | 'applications' | 'review' | 'letters' | 'rag' | 'history'
   const [loading, setLoading] = useState(true);
   const [lettersHistory, setLettersHistory] = useState([]);
-  const [showEditClientModal, setShowEditClientModal] = useState(false);
 
   useEffect(() => {
     loadWorkspace();
@@ -177,7 +175,7 @@ export default function ClientWorkspace({ clientId, onBack }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
             <button
               type="button"
-              onClick={() => setShowEditClientModal(true)}
+              onClick={() => onEditClient && onEditClient(client.id)}
               className="btn btn-secondary btn-sm"
               style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
             >
@@ -571,13 +569,6 @@ export default function ClientWorkspace({ clientId, onBack }) {
           )}
         </div>
       )}
-
-      <ClientEditModal
-        client={client}
-        isOpen={showEditClientModal}
-        onClose={() => setShowEditClientModal(false)}
-        onSaved={(updated) => setClient(updated)}
-      />
     </div>
   );
 }

@@ -6,6 +6,7 @@ import Login from './pages/Login';
 import Register from './pages/Register';
 import ClientsList from './pages/ClientsList';
 import ClientWorkspace from './pages/ClientWorkspace';
+import ClientEditPage from './pages/ClientEditPage';
 import ProducerCopilot from './pages/ProducerCopilot';
 import TemplateEditor from './pages/TemplateEditor';
 import AdminDashboard from './pages/AdminDashboard';
@@ -32,13 +33,14 @@ function getPathnameForPage(page) {
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(authApi.isAuthenticated());
   const [currentUser, setCurrentUser] = useState(authApi.getCurrentUser());
-  const [activePage, setActivePage] = useState(() => getPageFromPathname(window.location.pathname)); // 'home' | 'copilot' | 'clients' | 'workspace' | 'templates' | 'admin' | 'profile' | 'login' | 'register' | 'privacy' | 'terms'
+  const [activePage, setActivePage] = useState(() => getPageFromPathname(window.location.pathname)); // 'home' | 'copilot' | 'clients' | 'workspace' | 'client_edit' | 'templates' | 'admin' | 'profile' | 'login' | 'register' | 'privacy' | 'terms'
   const [selectedClientId, setSelectedClientId] = useState(null);
+  const [editClientReturnPage, setEditClientReturnPage] = useState('clients');
   const [isHealthModalOpen, setIsHealthModalOpen] = useState(false);
 
   const navigateTo = (page) => {
     setActivePage(page);
-    if (page !== 'workspace') {
+    if (page !== 'workspace' && page !== 'client_edit') {
       setSelectedClientId(null);
     }
     const targetPath = getPathnameForPage(page);
@@ -102,6 +104,12 @@ export default function App() {
     navigateTo('workspace');
   };
 
+  const handleOpenClientEdit = (clientId, returnPage = 'clients') => {
+    setSelectedClientId(clientId);
+    setEditClientReturnPage(returnPage);
+    navigateTo('client_edit');
+  };
+
   return (
     <div className="app-container" style={{ display: 'flex', flexDirection: 'column' }}>
       <Navbar
@@ -139,7 +147,10 @@ export default function App() {
         )}
 
         {activePage === 'copilot' && isAuthenticated && (
-          <ProducerCopilot initialClientId={selectedClientId} />
+          <ProducerCopilot
+            initialClientId={selectedClientId}
+            onEditClient={(clientId) => handleOpenClientEdit(clientId, 'copilot')}
+          />
         )}
 
         {activePage === 'login' && (
@@ -159,15 +170,37 @@ export default function App() {
         )}
 
         {activePage === 'clients' && isAuthenticated && (
-          <ClientsList onSelectClient={handleOpenClientWorkspace} />
+          <ClientsList
+            onSelectClient={handleOpenClientWorkspace}
+            onEditClient={(clientId) => handleOpenClientEdit(clientId, 'clients')}
+          />
         )}
 
         {activePage === 'workspace' && isAuthenticated && selectedClientId && (
           <ClientWorkspace
             clientId={selectedClientId}
+            onEditClient={(clientId) => handleOpenClientEdit(clientId, 'workspace')}
             onBack={() => {
               setActivePage('clients');
               setSelectedClientId(null);
+            }}
+          />
+        )}
+
+        {activePage === 'client_edit' && isAuthenticated && selectedClientId && (
+          <ClientEditPage
+            clientId={selectedClientId}
+            onOpenWorkspace={handleOpenClientWorkspace}
+            onBack={() => {
+              if (editClientReturnPage === 'workspace') {
+                setActivePage('workspace');
+              } else if (editClientReturnPage === 'copilot') {
+                setActivePage('copilot');
+                setSelectedClientId(null);
+              } else {
+                setActivePage('clients');
+                setSelectedClientId(null);
+              }
             }}
           />
         )}
