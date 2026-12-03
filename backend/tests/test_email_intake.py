@@ -338,3 +338,61 @@ def test_manual_assign_create_submission_and_archive(client: TestClient):
     inbox_after = client.get("/api/intake/inbox", headers=headers).json()
     assert inbox_after["needs_review_count"] == 0
     assert len(inbox_after["auto_filed"]) == 2
+
+
+def test_subject_company_inference_logo_filtering_and_custom_override(client: TestClient):
+    user, headers, _client_obj, _sub = _register_broker_and_deal(client, "infer4")
+    secret_headers = {"X-TwinCover-Intake-Secret": settings.INTAKE_WEBHOOK_SECRET}
+    small_logo_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * 15000).decode("ascii")
+    pdf_b64 = base64.b64encode(b"%PDF-1.4 Broker of Record Letter").decode("ascii")
+
+    resp = client.post(
+        "/api/intake/webhook",
+        json={
+            "intake_alias": user["intake_alias"],
+            "message_id": "<msg-bor-infer-001@spgcanada.ca>",
+            "from_address": "underwriter@spgcanada.ca",
+            "from_name": "SPG Underwriter",
+            "to_addresses": [user["intake_email"]],
+            "subject": "Fwd: RUSH - Broker of Record: MarjanDaVinci Laser & Cosmetics Inc. - CS630092",
+            "body_text": "Please review attached BOR letter.",
+            "attachments": [
+                {
+                    "filename": "image001.png",
+                    "content_type": "image/png",
+                    "size": 15008,
+                    "content_base64": small_logo_b64,
+                },
+                {
+                    "filename": "BOR_Letter.pdf",
+                    "content_type": "application/pdf",
+                    "size": 31,
+                    "content_base64": pdf_b64,
+                },
+            ],
+        },
+        headers=secret_headers,
+    )
+    assert resp.status_code == 200
+    em = resp.json()["email"]
+    assert em["match_status"] == "needs_review"
+    assert em["inferred_client_name"] == "MarjanDaVinci Laser & Cosmetics Inc."
+    # Outlook signature logo image001.png (<60KB) should be filtered out, leaving only the PDF
+    att_names = [a["filename"] for a in em["attachments_meta"]]
+    assert "image001.png" not in att_names
+    assert "BOR_Letter.pdf" in att_names
+
+    # Producer confirms/edits client name and specialty line inline
+    create_resp = client.post(
+        f"/api/intake/{em['id']}/create-submission",
+        json={
+            "client_name": "MarjanDaVinci Laser & Cosmetics Inc.",
+            "specialty_line": "general_commercial",
+            "run_sync": False,
+        },
+        headers=headers,
+    )
+    assert create_resp.status_code == 201
+    assert create_resp.json()["client_name"] == "MarjanDaVinci Laser & Cosmetics Inc."
+    assert len(create_resp.json()["artifact_ids"]) == 2  # email_thread + BOR_Letter.pdf
+

@@ -2,6 +2,8 @@ import PostalMime from 'postal-mime';
 
 const LIVE_WEBHOOK_TIMEOUT_MS = 12000;
 const MIN_INLINE_IMAGE_BYTES = 10 * 1024; // 10KB threshold for signature logos
+const MAX_SIGNATURE_LOGO_BYTES = 60 * 1024; // 60KB threshold for Outlook/Gmail inline image001.png logos
+const SIGNATURE_LOGO_REGEX = /^(image\d{3}|outlook-[a-z0-9_-]+)\.(png|jpe?g|gif)$/i;
 const ALWAYS_KEEP_EXTENSIONS = new Set(['.pdf', '.docx', '.doc', '.xlsx', '.xls', '.csv']);
 const ALWAYS_KEEP_MIMES = new Set([
   'application/pdf',
@@ -108,6 +110,9 @@ function shouldKeepAttachment(att) {
   }
 
   const isInline = String(att.disposition || '').toLowerCase() === 'inline' || Boolean(att.contentId);
+  if (isInline && SIGNATURE_LOGO_REGEX.test(filename) && byteLength < MAX_SIGNATURE_LOGO_BYTES) {
+    return false;
+  }
   if (isInline && byteLength < MIN_INLINE_IMAGE_BYTES) {
     return false;
   }

@@ -284,6 +284,13 @@ export default function ProducerCopilot({ initialClientId = null }) {
   const [copiedDealEmail, setCopiedDealEmail] = useState(false);
   const [copiedInboxEmail, setCopiedInboxEmail] = useState(false);
   const [expandedEmailArtifacts, setExpandedEmailArtifacts] = useState({});
+  const [newSubFromEmailId, setNewSubFromEmailId] = useState(null);
+  const [newSubFromEmailForm, setNewSubFromEmailForm] = useState({
+    client_name: '',
+    contact_email: '',
+    specialty_line: 'general_commercial',
+    title: '',
+  });
 
   const loadIntakeInbox = async () => {
     setLoadingIntake(true);
@@ -355,10 +362,33 @@ export default function ProducerCopilot({ initialClientId = null }) {
     }
   };
 
-  const handleCreateSubmissionFromEmail = async (emailItem) => {
+  const handleOpenCreateSubmissionForm = (emailItem) => {
+    const cleanedSubject = (emailItem.subject || '')
+      .replace(/^(?:(?:re|fwd|fw)\s*:\s*)+/i, '')
+      .trim();
+    const defaultClientName = emailItem.inferred_client_name || '';
+    setNewSubFromEmailId(emailItem.id);
+    setNewSubFromEmailForm({
+      client_name: defaultClientName,
+      contact_email: emailItem.inferred_contact_email || emailItem.from_address || '',
+      specialty_line: 'general_commercial',
+      title: defaultClientName && cleanedSubject
+        ? `${defaultClientName} — ${cleanedSubject.slice(0, 72)}`
+        : cleanedSubject.slice(0, 80),
+    });
+  };
+
+  const handleCreateSubmissionFromEmail = async (emailItem, customPayload = null) => {
     setIntakeActionBusyId(emailItem.id);
     try {
-      const res = await intakeApi.createSubmissionFromEmail(emailItem.id, {});
+      const payload = customPayload || {
+        client_name: newSubFromEmailForm.client_name?.trim() || undefined,
+        contact_email: newSubFromEmailForm.contact_email?.trim() || undefined,
+        specialty_line: newSubFromEmailForm.specialty_line || 'general_commercial',
+        title: newSubFromEmailForm.title?.trim() || undefined,
+      };
+      const res = await intakeApi.createSubmissionFromEmail(emailItem.id, payload);
+      setNewSubFromEmailId(null);
       await loadIntakeInbox();
       await loadInitialData();
       if (res.submission_id) {
@@ -3903,7 +3933,11 @@ export default function ProducerCopilot({ initialClientId = null }) {
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => handleCreateSubmissionFromEmail(em)}
+                            onClick={() =>
+                              newSubFromEmailId === em.id
+                                ? setNewSubFromEmailId(null)
+                                : handleOpenCreateSubmissionForm(em)
+                            }
                             className="btn btn-secondary btn-sm"
                             style={{ fontSize: '12px', borderColor: '#BFDBFE', color: '#1D4ED8' }}
                           >
@@ -3920,6 +3954,115 @@ export default function ProducerCopilot({ initialClientId = null }) {
                             Dismiss
                           </button>
                         </div>
+
+                        {newSubFromEmailId === em.id && (
+                          <div
+                            style={{
+                              marginTop: '12px',
+                              padding: '12px',
+                              borderRadius: '10px',
+                              background: '#F8FAFC',
+                              border: '1px solid #BFDBFE',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '8px',
+                            }}
+                          >
+                            <div style={{ fontSize: '12px', fontWeight: 700, color: '#0F172A' }}>
+                              Confirm Client &amp; New Submission Details
+                            </div>
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                              <div>
+                                <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '3px' }}>
+                                  Client / Insured Name
+                                </label>
+                                <input
+                                  type="text"
+                                  className="form-input"
+                                  value={newSubFromEmailForm.client_name}
+                                  onChange={(e) =>
+                                    setNewSubFromEmailForm((prev) => ({ ...prev, client_name: e.target.value }))
+                                  }
+                                  placeholder="e.g. MarjanDaVinci Laser & Cosmetics Inc."
+                                  style={{ fontSize: '12px', padding: '6px 9px' }}
+                                />
+                              </div>
+                              <div>
+                                <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '3px' }}>
+                                  Specialty Line
+                                </label>
+                                <select
+                                  className="form-select"
+                                  value={newSubFromEmailForm.specialty_line}
+                                  onChange={(e) =>
+                                    setNewSubFromEmailForm((prev) => ({ ...prev, specialty_line: e.target.value }))
+                                  }
+                                  style={{ fontSize: '12px', padding: '6px 9px' }}
+                                >
+                                  <option value="general_commercial">Commercial P&amp;C (COPE)</option>
+                                  <option value="construction">Construction &amp; Wrap-Up</option>
+                                  <option value="cyber_ai">Cyber, Tech E&amp;O &amp; AI Liability</option>
+                                  <option value="marine">Commercial Marine</option>
+                                  <option value="environmental">Environmental / Pollution</option>
+                                </select>
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                              <div>
+                                <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '3px' }}>
+                                  Contact Email
+                                </label>
+                                <input
+                                  type="email"
+                                  className="form-input"
+                                  value={newSubFromEmailForm.contact_email}
+                                  onChange={(e) =>
+                                    setNewSubFromEmailForm((prev) => ({ ...prev, contact_email: e.target.value }))
+                                  }
+                                  placeholder="client@company.com"
+                                  style={{ fontSize: '12px', padding: '6px 9px' }}
+                                />
+                              </div>
+                              <div>
+                                <label style={{ display: 'block', fontSize: '11px', fontWeight: 600, color: '#475569', marginBottom: '3px' }}>
+                                  Submission Title
+                                </label>
+                                <input
+                                  type="text"
+                                  className="form-input"
+                                  value={newSubFromEmailForm.title}
+                                  onChange={(e) =>
+                                    setNewSubFromEmailForm((prev) => ({ ...prev, title: e.target.value }))
+                                  }
+                                  placeholder="Deal title"
+                                  style={{ fontSize: '12px', padding: '6px 9px' }}
+                                />
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '4px' }}>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setNewSubFromEmailId(null)}
+                                className="btn btn-ghost btn-sm"
+                                style={{ fontSize: '12px' }}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy || !newSubFromEmailForm.client_name.trim()}
+                                onClick={() => handleCreateSubmissionFromEmail(em)}
+                                className="btn btn-primary btn-sm"
+                                style={{ fontSize: '12px' }}
+                              >
+                                {isBusy ? 'Creating...' : 'Create Client & Submission'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })

@@ -63,6 +63,31 @@ VALID_ATTACHMENT_EXTENSIONS = {
 }
 
 EMAIL_REGEX = re.compile(r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})")
+SIGNATURE_LOGO_REGEX = re.compile(r"^(image\d{3}|outlook-[a-z0-9_-]+)\.(png|jpe?g|gif)$", re.I)
+COMPANY_ENTITY_REGEX = re.compile(
+    r"([A-Z0-9][A-Za-z0-9&'.,\- ]{2,80}?\b(?:Inc\.?|Ltd\.?|Limited|LLC|L\.L\.C\.|Corp\.?|Corporation|LLP|LP|Co\.|Company))",
+)
+
+
+def _extract_company_from_subject(subject: Optional[str]) -> Optional[str]:
+    """Extract an insured/company name from a subject line when a legal entity suffix is present."""
+    if not subject:
+        return None
+    cleaned = re.sub(r"^(?:(?:re|fwd|fw)\s*:\s*)+", "", subject.strip(), flags=re.I)
+    # Split on common email prefixes like "RUSH - Broker of Record: <Insured> - <Ref>"
+    segments = [seg.strip() for seg in re.split(r"[:|—–]", cleaned) if seg.strip()]
+    for seg in reversed(segments):
+        m = COMPANY_ENTITY_REGEX.search(seg)
+        if m:
+            candidate = m.group(1).strip(" -–—:,")
+            if len(candidate) >= 4:
+                return candidate
+    m = COMPANY_ENTITY_REGEX.search(cleaned)
+    if m:
+        candidate = m.group(1).strip(" -–—:,")
+        if len(candidate) >= 4:
+            return candidate
+    return None
 
 
 def detect_intake_artifact_type(filename: str, content_type: Optional[str] = None) -> str:
@@ -174,7 +199,10 @@ def infer_prospect_info(email_row: InboundEmail) -> Tuple[str, str, Optional[str
     contact_name = email_row.from_name or None
     domain = extract_domain(contact_email)
 
-    if domain and domain not in GENERIC_EMAIL_DOMAINS:
+    subject_company = _extract_company_from_subject(email_row.subject)
+    if subject_company:
+        company_name = subject_company
+    elif domain and domain not in GENERIC_EMAIL_DOMAINS:
         base = domain.split(".")[0].replace("-", " ").replace("_", " ").strip()
         company_name = " ".join(w.capitalize() for w in base.split()) or "New Commercial Prospect"
     elif contact_name:
@@ -219,6 +247,10 @@ class EmailIntakeService:
                     continue
 
             if not raw_bytes:
+                continue
+
+            # Skip common Outlook/Gmail inline signature logo images under 60KB
+            if SIGNATURE_LOGO_REGEX.match(filename) and len(raw_bytes) < 60 * 1024:
                 continue
 
             # Keep valid document/image attachments (or anything >=10KB)
@@ -721,6 +753,7 @@ class EmailIntakeService:
 
         cleaned = (email_row.cleaned_body_text or email_row.body_text or "").strip()
         snippet = re.sub(r"\s+", " ", cleaned)[:220]
+        inferred_company, inferred_email, inferred_contact = infer_prospect_info(email_row)
 
         return {
             "id": email_row.id,
@@ -746,6 +779,9 @@ class EmailIntakeService:
             "match_confidence": email_row.match_confidence,
             "suggested_submission_ids": [s["submission_id"] for s in suggestions],
             "suggested_submissions": suggestions,
+            "inferred_client_name": inferred_company,
+            "inferred_contact_email": inferred_email,
+            "inferred_contact_name": inferred_contact,
             "received_at": email_row.received_at,
             "created_at": email_row.created_at,
         }

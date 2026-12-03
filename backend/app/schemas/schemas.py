@@ -592,6 +592,9 @@ class InboundEmailResponse(BaseModel):
     match_confidence: Optional[float] = None
     suggested_submission_ids: List[int] = []
     suggested_submissions: List[SuggestedSubmissionItem] = []
+    inferred_client_name: Optional[str] = None
+    inferred_contact_email: Optional[str] = None
+    inferred_contact_name: Optional[str] = None
     received_at: datetime
     created_at: datetime
 
