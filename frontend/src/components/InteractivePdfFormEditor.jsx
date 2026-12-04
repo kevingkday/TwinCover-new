@@ -6,6 +6,64 @@ import { esignApi } from '../api/esignApi';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
+class PdfEditorErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(err) {
+    return { hasError: true, message: err?.message || 'Unable to render PDF editor.' };
+  }
+
+  componentDidCatch(err) {
+    console.error('InteractivePdfFormEditor crashed:', err);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          style={{
+            padding: '20px',
+            background: '#FEF2F2',
+            border: '1px solid #FECACA',
+            borderRadius: '10px',
+            color: '#991B1B',
+            fontSize: '13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+          }}
+        >
+          <AlertCircle size={16} />
+          <span>
+            Interactive PDF viewer error: {this.state.message}. Switch to <strong>Saved DB Values</strong> above to edit fields safely.
+          </span>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function pdfRectToViewportBox(rect, viewport) {
+  if (!viewport?.transform || !Array.isArray(rect) || rect.length !== 4) return null;
+  const [x1, y1, x2, y2] = rect.map(Number);
+  if ([x1, y1, x2, y2].some((n) => Number.isNaN(n))) return null;
+  const m = viewport.transform;
+  const vx1 = x1 * m[0] + y1 * m[2] + m[4];
+  const vy1 = x1 * m[1] + y1 * m[3] + m[5];
+  const vx2 = x2 * m[0] + y2 * m[2] + m[4];
+  const vy2 = x2 * m[1] + y2 * m[3] + m[5];
+  return {
+    left: Math.min(vx1, vx2),
+    top: Math.min(vy1, vy2),
+    width: Math.abs(vx2 - vx1),
+    height: Math.abs(vy2 - vy1),
+  };
+}
+
 function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValue }) {
   const canvasRef = useRef(null);
   const [viewportInfo, setViewportInfo] = useState(null);
@@ -29,11 +87,12 @@ function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValu
         canvas.style.height = `${viewport.height}px`;
 
         const ctx = canvas.getContext('2d');
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
 
         renderTask = page.render({
           canvasContext: ctx,
           viewport,
+          transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null,
           annotationMode: pdfjsLib.AnnotationMode?.DISABLE ?? 0,
         });
         await renderTask.promise;
@@ -56,15 +115,7 @@ function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValu
     };
   }, [pdfDoc, pageNumber, scale]);
 
-  const toBoxStyle = (rect) => {
-    if (!viewportInfo?.viewport || !rect || rect.length !== 4) return null;
-    const [vx1, vy1, vx2, vy2] = viewportInfo.viewport.convertToViewportRectangle(rect);
-    const left = Math.min(vx1, vx2);
-    const top = Math.min(vy1, vy2);
-    const width = Math.abs(vx2 - vx1);
-    const height = Math.abs(vy2 - vy1);
-    return { left, top, width, height };
-  };
+  const toBoxStyle = (rect) => pdfRectToViewportBox(rect, viewportInfo?.viewport);
 
   const pageFields = (fields || []).filter((f) => Number(f.page || 1) === pageNumber);
 
@@ -92,9 +143,9 @@ function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValu
             : field.label;
 
           // Merged Yes / No radio checkbox pair — render clickable square on EACH box!
-          if (field.field_type === 'radio' && field.widget_rects) {
+          if (field.field_type === 'radio' && field.widget_rects && typeof field.widget_rects === 'object') {
             return Object.entries(field.widget_rects).map(([optLabel, info]) => {
-              if (Number(info.page || 1) !== pageNumber) return null;
+              if (!info || Number(info.page || 1) !== pageNumber) return null;
               const box = toBoxStyle(info.rect);
               if (!box) return null;
               const isSelected = String(val || '').toLowerCase() === optLabel.toLowerCase();
@@ -260,7 +311,7 @@ function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValu
   );
 }
 
-export default function InteractivePdfFormEditor({ requestId, fields, values, onChangeValue }) {
+function InteractivePdfFormEditorInner({ requestId, fields, values, onChangeValue }) {
   const [pdfDoc, setPdfDoc] = useState(null);
   const [numPages, setNumPages] = useState(0);
   const [scale, setScale] = useState(1.35);
@@ -391,5 +442,13 @@ export default function InteractivePdfFormEditor({ requestId, fields, values, on
         ))}
       </div>
     </div>
+  );
+}
+
+export default function InteractivePdfFormEditor(props) {
+  return (
+    <PdfEditorErrorBoundary>
+      <InteractivePdfFormEditorInner {...props} />
+    </PdfEditorErrorBoundary>
   );
 }
