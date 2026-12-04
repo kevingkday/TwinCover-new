@@ -775,6 +775,130 @@ class PdfEsignService:
             logger.warning(f"Unable to decode drawn signature PNG: {exc}")
             return None
 
+    def render_filled_preview_pdf(
+        self,
+        blank_pdf_bytes: bytes,
+        fields_schema: List[Dict[str, Any]],
+        is_acroform: bool,
+        current_values: Optional[Dict[str, Any]] = None,
+        signer_name: Optional[str] = None,
+        signer_position: Optional[str] = None,
+        signed_date: Optional[str] = None,
+    ) -> bytes:
+        """
+        Render a clean live preview of the official carrier PDF with all current values
+        and Yes/No checkmarks stamped into their exact AcroForm box coordinates (without
+        adding a signature or Audit Certificate page). Also ready for external signing tools like SignuDoc.
+        """
+        reader = PdfReader(io.BytesIO(blank_pdf_bytes))
+        writer = PdfWriter()
+        vals = current_values or {}
+
+        fields_by_page: Dict[int, List[Dict[str, Any]]] = {}
+        for f in fields_schema:
+            fields_by_page.setdefault(int(f.get("page", 1)), []).append(f)
+
+        for idx, page in enumerate(reader.pages):
+            page_num = idx + 1
+            width = float(page.mediabox.width)
+            height = float(page.mediabox.height)
+            page_fields = fields_by_page.get(page_num, [])
+
+            if "/Annots" in page:
+                annots_obj = _deref(page["/Annots"])
+                if annots_obj:
+                    non_widgets = [
+                        a for a in annots_obj
+                        if str(_deref(a).get("/Subtype", "")) != "/Widget"
+                    ]
+                    if non_widgets:
+                        page[NameObject("/Annots")] = non_widgets
+                    else:
+                        del page[NameObject("/Annots")]
+
+            writer_page = writer.add_page(page)
+
+            if is_acroform and page_fields:
+                overlay_buf = io.BytesIO()
+                c = canvas.Canvas(overlay_buf, pagesize=(width, height))
+
+                for f in page_fields:
+                    rect = f.get("rect")
+                    fname = f["name"]
+                    ftype = f.get("field_type", "text")
+                    if ftype == "signature":
+                        continue
+
+                    val = vals.get(fname, f.get("value", ""))
+                    low = f"{fname} {f.get('label', '')}".lower()
+                    if ftype == "date" and signed_date:
+                        val = signed_date
+                    elif f.get("section") == "Applicant Signature & Declaration" and ftype == "text":
+                        if any(k in low for k in ("print name", "printed name", "applicant name")) and signer_name:
+                            val = signer_name
+                        elif "position" in low and signer_position:
+                            val = signer_position
+
+                    if ftype == "checkbox" and rect:
+                        checked = val in (True, "true", "True", "yes", "Yes", "1", f.get("on_value"))
+                        if checked:
+                            x0, y0, x1, y1 = rect
+                            cx = (x0 + x1) / 2.0
+                            cy = (y0 + y1) / 2.0
+                            c.setStrokeColor(colors.HexColor("#0F172A"))
+                            c.setLineWidth(1.6)
+                            r = min(x1 - x0, y1 - y0) * 0.28
+                            c.line(cx - r, cy, cx - r * 0.2, cy - r * 0.85)
+                            c.line(cx - r * 0.2, cy - r * 0.85, cx + r * 1.05, cy + r * 0.9)
+                        continue
+
+                    if ftype == "radio":
+                        widget_rects = f.get("widget_rects") or {}
+                        chosen = str(val or "")
+                        target = widget_rects.get(chosen)
+                        if target and target.get("page") == page_num and target.get("rect"):
+                            x0, y0, x1, y1 = target["rect"]
+                            cx = (x0 + x1) / 2.0
+                            cy = (y0 + y1) / 2.0
+                            c.setStrokeColor(colors.HexColor("#0F172A"))
+                            c.setLineWidth(1.6)
+                            r = min(x1 - x0, y1 - y0) * 0.28
+                            c.line(cx - r, cy, cx - r * 0.2, cy - r * 0.85)
+                            c.line(cx - r * 0.2, cy - r * 0.85, cx + r * 1.05, cy + r * 0.9)
+                        continue
+
+                    if rect and val is not None and str(val).strip() != "":
+                        x0, y0, x1, y1 = rect
+                        box_w = max(16.0, x1 - x0)
+                        box_h = max(10.0, y1 - y0)
+                        c.setFillColor(colors.white)
+                        c.rect(x0 + 0.5, y0 + 0.5, box_w - 1, box_h - 1, fill=1, stroke=0)
+
+                        c.setFillColor(colors.HexColor("#0F172A"))
+                        text_str = str(val).strip()
+                        if ftype == "textarea" or box_h > 28:
+                            c.setFont("Helvetica", 8.5)
+                            y_cursor = y1 - 10
+                            for line in text_str.splitlines():
+                                while line and y_cursor >= y0 + 3:
+                                    max_chars = max(12, int(box_w / 4.8))
+                                    c.drawString(x0 + 3, y_cursor, line[:max_chars])
+                                    line = line[max_chars:]
+                                    y_cursor -= 10
+                        else:
+                            font_size = min(10.0, max(7.5, box_h * 0.62))
+                            c.setFont("Helvetica", font_size)
+                            c.drawString(x0 + 3, y0 + (box_h - font_size) / 2.0 + 1.5, text_str[:110])
+
+                c.save()
+                overlay_buf.seek(0)
+                overlay_reader = PdfReader(overlay_buf)
+                writer_page.merge_page(overlay_reader.pages[0])
+
+        out_buf = io.BytesIO()
+        writer.write(out_buf)
+        return out_buf.getvalue()
+
     def render_signed_pdf_with_audit_certificate(
         self,
         blank_pdf_bytes: bytes,

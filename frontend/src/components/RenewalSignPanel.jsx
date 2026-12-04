@@ -111,6 +111,38 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     }
   };
 
+  const handleOpenBrokerFilledPreview = async (downloadOnly = false) => {
+    if (!selectedReq) return;
+    setSaving(true);
+    setError(null);
+    try {
+      // Save latest broker edits first so the preview PDF reflects them immediately
+      const updated = await esignApi.updateRequest(selectedReq.id, {
+        ...editMeta,
+        fields: editableFields,
+        status: selectedReq.status,
+      });
+      syncSelectedRequest(updated);
+      const blob = await esignApi.fetchBrokerPreviewBlob(updated.id);
+      const url = window.URL.createObjectURL(blob);
+      if (downloadOnly) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${updated.blank_pdf_filename.replace(/\.pdf$/i, '')}_PREFILLED.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => window.URL.revokeObjectURL(url), 2000);
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      setError(err.message || 'Unable to generate pre-filled PDF preview.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSaveAndActivate = async (activate = false) => {
     if (!selectedReq) return;
     setSaving(true);
@@ -229,6 +261,26 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
               </p>
             </div>
             <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleOpenBrokerFilledPreview(false)}
+                className="btn btn-secondary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                title="Save edits and preview your numbers stamped inside the official carrier PDF"
+              >
+                <Eye size={13} color="#2563EB" /> Preview Filled PDF
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleOpenBrokerFilledPreview(true)}
+                className="btn btn-secondary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                title="Download pre-filled official carrier PDF (ready for SignuDoc or email)"
+              >
+                <Download size={13} /> Download Pre-Filled PDF
+              </button>
               <button
                 type="button"
                 disabled={saving}

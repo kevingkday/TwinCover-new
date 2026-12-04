@@ -232,6 +232,22 @@ def test_full_native_renewal_fill_and_sign_lifecycle(client: TestClient):
     assert pub_data["agency_name"] == "Ocean Falls Insurance Services"
     assert "NOTICE TO APPLICANT" in (pub_data["legal_notice_text"] or "")
 
+    # 4b. Live filled PDF preview (both broker GET and public POST) stamps values onto official PDF
+    broker_prev = client.get(f"/api/esign/requests/{req_id}/preview.pdf", headers=headers)
+    assert broker_prev.status_code == 200
+    assert broker_prev.headers["content-type"] == "application/pdf"
+    broker_prev_text = PdfReader(io.BytesIO(broker_prev.content)).pages[0].extract_text() or ""
+    assert "750,000" in broker_prev_text
+
+    pub_prev = client.post(
+        f"/api/esign/public/{token}/preview.pdf",
+        json={"values": {"Domestic_Revenue_Last": "812,500", "Manual_Payroll": "190,000"}},
+    )
+    assert pub_prev.status_code == 200
+    pub_prev_text = PdfReader(io.BytesIO(pub_prev.content)).pages[0].extract_text() or ""
+    assert "812,500" in pub_prev_text
+    assert "190,000" in pub_prev_text
+
     # 5. Insured submits confirmed values + drawn PNG signature
     submit_resp = client.post(
         f"/api/esign/public/{token}/submit",

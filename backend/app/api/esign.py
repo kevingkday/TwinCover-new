@@ -19,7 +19,7 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
@@ -347,6 +347,52 @@ def void_signature_request(
     return _serialize_request(req, db)
 
 
+@router.get("/requests/{request_id}/preview.pdf")
+def preview_broker_filled_pdf(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Render a live pre-filled copy of the official carrier PDF for broker review or export (e.g. SignuDoc)."""
+    req = (
+        db.query(SignatureRequest)
+        .filter(SignatureRequest.id == request_id, SignatureRequest.broker_id == current_user.id)
+        .first()
+    )
+    if not req:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Signature request not found.")
+    if req.status == "signed" and req.signed_pdf_path and os.path.exists(req.signed_pdf_path):
+        base = os.path.splitext(req.blank_pdf_filename)[0]
+        return FileResponse(
+            path=req.signed_pdf_path,
+            filename=f"{base}_SIGNED.pdf",
+            media_type="application/pdf",
+        )
+    if not req.blank_pdf_path or not os.path.exists(req.blank_pdf_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF file not found.")
+
+    with open(req.blank_pdf_path, "rb") as f:
+        blank_bytes = f.read()
+    fields_schema = json.loads(req.fields_schema_json or "[]")
+    is_acroform = any(f.get("rect") is not None for f in fields_schema)
+    saved_vals = {f["name"]: f.get("value", "") for f in fields_schema}
+
+    preview_bytes = pdf_esign_service.render_filled_preview_pdf(
+        blank_pdf_bytes=blank_bytes,
+        fields_schema=fields_schema,
+        is_acroform=is_acroform,
+        current_values=saved_vals,
+        signer_name=req.signer_name,
+        signer_position=req.signer_position,
+    )
+    base = os.path.splitext(req.blank_pdf_filename)[0]
+    return Response(
+        content=preview_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{base}_PREFILLED.pdf"'},
+    )
+
+
 @router.get("/requests/{request_id}/download")
 def download_signature_request_pdf(
     request_id: int,
@@ -434,17 +480,63 @@ def get_public_signature_page(token: str, db: Session = Depends(get_db)):
 
 @router.get("/public/{token}/preview.pdf")
 def preview_public_pdf(token: str, db: Session = Depends(get_db)):
-    """Stream the official carrier PDF inline so the client can preview it before signing."""
+    """Stream the official carrier PDF inline with all saved pre-filled values stamped live."""
     req = _get_valid_public_request(token, db)
-    target_path = (
-        req.signed_pdf_path
-        if req.status == "signed" and req.signed_pdf_path and os.path.exists(req.signed_pdf_path)
-        else req.blank_pdf_path
-    )
-    if not target_path or not os.path.exists(target_path):
+    if req.status == "signed" and req.signed_pdf_path and os.path.exists(req.signed_pdf_path):
+        return FileResponse(
+            path=req.signed_pdf_path,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"'},
+        )
+    if not req.blank_pdf_path or not os.path.exists(req.blank_pdf_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF preview not available.")
-    return FileResponse(
-        path=target_path,
+
+    with open(req.blank_pdf_path, "rb") as f:
+        blank_bytes = f.read()
+    fields_schema = json.loads(req.fields_schema_json or "[]")
+    is_acroform = any(f.get("rect") is not None for f in fields_schema)
+    saved_vals = {f["name"]: f.get("value", "") for f in fields_schema}
+    preview_bytes = pdf_esign_service.render_filled_preview_pdf(
+        blank_pdf_bytes=blank_bytes,
+        fields_schema=fields_schema,
+        is_acroform=is_acroform,
+        current_values=saved_vals,
+        signer_name=req.signer_name,
+        signer_position=req.signer_position,
+    )
+    return Response(
+        content=preview_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"'},
+    )
+
+
+@router.post("/public/{token}/preview.pdf")
+def preview_public_pdf_live(
+    token: str,
+    payload: Dict[str, Any],
+    db: Session = Depends(get_db),
+):
+    """Render a live preview of the official carrier PDF reflecting the client's current unsaved edits."""
+    req = _get_valid_public_request(token, db)
+    if not req.blank_pdf_path or not os.path.exists(req.blank_pdf_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF preview not available.")
+
+    with open(req.blank_pdf_path, "rb") as f:
+        blank_bytes = f.read()
+    fields_schema = json.loads(req.fields_schema_json or "[]")
+    is_acroform = any(f.get("rect") is not None for f in fields_schema)
+    preview_bytes = pdf_esign_service.render_filled_preview_pdf(
+        blank_pdf_bytes=blank_bytes,
+        fields_schema=fields_schema,
+        is_acroform=is_acroform,
+        current_values=payload.get("values") or {},
+        signer_name=payload.get("signer_name") or req.signer_name,
+        signer_position=payload.get("signer_position") or req.signer_position,
+        signed_date=payload.get("signed_date"),
+    )
+    return Response(
+        content=preview_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"'},
     )

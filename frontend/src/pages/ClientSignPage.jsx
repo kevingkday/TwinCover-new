@@ -40,6 +40,37 @@ export default function ClientSignPage({ token }) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState(null);
   const [signedReceipt, setSignedReceipt] = useState(null);
+  const [livePreviewUrl, setLivePreviewUrl] = useState(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (livePreviewUrl) window.URL.revokeObjectURL(livePreviewUrl);
+    };
+  }, [livePreviewUrl]);
+
+  const handleOpenLivePreview = async () => {
+    setActiveTab('preview');
+    setLoadingPreview(true);
+    try {
+      const blob = await esignApi.fetchPublicLivePreviewBlob(token, {
+        values,
+        signer_name: signerName,
+        signer_position: signerPosition,
+        signed_date: signedDate,
+      });
+      const nextUrl = window.URL.createObjectURL(blob);
+      setLivePreviewUrl((prev) => {
+        if (prev) window.URL.revokeObjectURL(prev);
+        return nextUrl;
+      });
+    } catch (err) {
+      console.error('Live preview fallback:', err);
+      setLivePreviewUrl(esignApi.getPublicPreviewUrl(token));
+    } finally {
+      setLoadingPreview(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -332,22 +363,28 @@ export default function ClientSignPage({ token }) {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('preview')}
+                onClick={handleOpenLivePreview}
                 className={`btn ${activeTab === 'preview' ? 'btn-primary' : 'btn-secondary'}`}
                 style={{ fontSize: '13px', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
               >
                 <Eye size={15} />
-                <span>Preview Official Carrier PDF</span>
+                <span>{loadingPreview ? 'Rendering Filled PDF...' : 'Preview Filled Carrier PDF'}</span>
               </button>
             </div>
 
             {activeTab === 'preview' ? (
               <div style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: '14px', overflow: 'hidden' }}>
-                <iframe
-                  title="Official Carrier PDF Preview"
-                  src={esignApi.getPublicPreviewUrl(token)}
-                  style={{ width: '100%', height: '760px', border: 'none' }}
-                />
+                {loadingPreview ? (
+                  <div style={{ padding: '48px', textAlign: 'center', color: '#475569', fontSize: '14px' }}>
+                    Rendering your values onto the official carrier PDF...
+                  </div>
+                ) : (
+                  <iframe
+                    title="Official Carrier PDF Live Preview"
+                    src={livePreviewUrl || esignApi.getPublicPreviewUrl(token)}
+                    style={{ width: '100%', height: '760px', border: 'none' }}
+                  />
+                )}
               </div>
             ) : (
               <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>

@@ -65,6 +65,24 @@ export const esignApi = {
     document.body.removeChild(a);
   },
 
+  async fetchBrokerPreviewBlob(requestId) {
+    return apiRequest(`/esign/requests/${requestId}/preview.pdf`, {
+      responseType: 'blob',
+    });
+  },
+
+  async fetchPublicLivePreviewBlob(token, payload) {
+    const resp = await fetch(`${API_BASE_URL}/esign/public/${encodeURIComponent(token)}/preview.pdf`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      throw new Error('Failed to generate live PDF preview.');
+    }
+    return resp.blob();
+  },
+
   // Public zero-login client endpoints (never send JWT or trigger broker logout)
   async getPublicRequest(token) {
     const resp = await fetch(`${API_BASE_URL}/esign/public/${encodeURIComponent(token)}`);
