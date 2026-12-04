@@ -136,6 +136,14 @@ export const esignApi = {
     });
   },
 
+  async fetchPublicBlankPdfArrayBuffer(token) {
+    const resp = await fetch(`${API_BASE_URL}/esign/public/${encodeURIComponent(token)}/blank.pdf`);
+    if (!resp.ok) {
+      throw new Error('Failed to load official carrier PDF.');
+    }
+    return resp.arrayBuffer();
+  },
+
   async fetchPublicLivePreviewBlob(token, payload) {
     const resp = await fetch(`${API_BASE_URL}/esign/public/${encodeURIComponent(token)}/preview.pdf`, {
       method: 'POST',

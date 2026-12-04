@@ -911,6 +911,19 @@ def get_public_signature_page(token: str, db: Session = Depends(get_db)):
     )
 
 
+@router.get("/public/{token}/blank.pdf")
+def get_public_blank_pdf(token: str, db: Session = Depends(get_db)):
+    """Stream the original blank carrier PDF for the client's direct in-PDF interactive editor."""
+    req = _get_valid_public_request(token, db)
+    if not req.blank_pdf_path or not os.path.exists(req.blank_pdf_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Blank PDF not found.")
+    return FileResponse(
+        path=req.blank_pdf_path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"'},
+    )
+
+
 @router.get("/public/{token}/preview.pdf")
 def preview_public_pdf(token: str, db: Session = Depends(get_db)):
     """Stream the official carrier PDF inline with all saved pre-filled values stamped live."""
@@ -1116,13 +1129,18 @@ async def submit_public_signature(
     db.commit()
     db.refresh(art)
 
-    # Update SignatureRequest record
+    # Update SignatureRequest record (sync client edits back into both fields_schema_json and filled_values_json)
+    submitted_vals = payload.values or {}
+    for f_item in fields_schema:
+        if f_item["name"] in submitted_vals:
+            f_item["value"] = submitted_vals[f_item["name"]]
+    req.fields_schema_json = json.dumps(fields_schema)
     req.signer_name = payload.signer_name.strip()
     if payload.signer_position is not None:
         req.signer_position = payload.signer_position.strip() or req.signer_position
     if payload.signer_email is not None:
         req.signer_email = payload.signer_email.strip() or req.signer_email
-    req.filled_values_json = json.dumps(payload.values or {})
+    req.filled_values_json = json.dumps(submitted_vals)
     req.status = "signed"
     req.signed_pdf_path = signed_path
     req.signed_artifact_id = art.id

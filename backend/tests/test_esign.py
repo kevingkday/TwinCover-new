@@ -232,6 +232,11 @@ def test_full_native_renewal_fill_and_sign_lifecycle(client: TestClient):
     assert pub_data["agency_name"] == "Ocean Falls Insurance Services"
     assert "NOTICE TO APPLICANT" in (pub_data["legal_notice_text"] or "")
 
+    # 4a. Public blank PDF streams cleanly for the client's direct in-PDF editor
+    pub_blank = client.get(f"/api/esign/public/{token}/blank.pdf")
+    assert pub_blank.status_code == 200
+    assert pub_blank.content.startswith(b"%PDF")
+
     # 4b. Live filled PDF preview (both broker GET and public POST) stamps values onto official PDF
     broker_prev = client.get(f"/api/esign/requests/{req_id}/preview.pdf", headers=headers)
     assert broker_prev.status_code == 200

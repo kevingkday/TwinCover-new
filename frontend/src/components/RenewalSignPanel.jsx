@@ -260,6 +260,45 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     }
   };
 
+  const handleCopyClientLink = async () => {
+    if (!selectedReq) return;
+    setSaving(true);
+    setError(null);
+    try {
+      // Save any latest PDF edits to DB first so the client immediately sees them
+      const res = await esignApi.saveCompletedPdf(selectedReq.id, {
+        values: fieldValues,
+        title: editMeta.title,
+        signer_name: editMeta.signer_name,
+        signer_email: editMeta.signer_email,
+        signer_position: editMeta.signer_position,
+        save_to_vault: false,
+      });
+      if (selectedReq.status === 'draft') {
+        await esignApi.updateRequest(selectedReq.id, { status: 'sent' });
+      }
+      syncSelectedRequest(res.request);
+      await loadTemplatesAndRequests();
+      const url = getSignUrl(selectedReq);
+      await handleCopy(url, `top_link_${selectedReq.id}`);
+      setSuccessMsg(`Saved your edits and copied the client signing link (${url}). Email it to the client so they can edit directly on the PDF and sign.`);
+    } catch (err) {
+      setError(err.message || 'Failed to save & copy client link.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const getMailtoHref = (req) => {
+    const url = getSignUrl(req);
+    const to = encodeURIComponent(editMeta.signer_email || req.signer_email || '');
+    const subject = encodeURIComponent(`Please Review & Sign: ${editMeta.title || req.title}`);
+    const body = encodeURIComponent(
+      `Hi ${editMeta.signer_name || req.signer_name || 'there'},\n\nPlease review, update any figures if needed, and electronically sign your renewal application directly on the form here (no login required):\n${url}\n\nThank you!`
+    );
+    return `mailto:${to}?subject=${subject}&body=${body}`;
+  };
+
   const getSignUrl = (req) => `${window.location.origin}/sign/${req.token}`;
 
   return (
@@ -442,12 +481,46 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => handleSavePdfAndSyncDb({ saveToVault: true })}
+                onClick={handleCopyClientLink}
                 className="btn btn-primary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                title="Save your PDF edits and copy the zero-login link so the client can edit & sign directly on the PDF"
+              >
+                {copiedKey === `top_link_${selectedReq.id}` ? <Check size={14} /> : <Copy size={14} />}
+                <span>{copiedKey === `top_link_${selectedReq.id}` ? 'Client Link Copied!' : 'Copy Client Link'}</span>
+              </button>
+
+              <a
+                href={getMailtoHref(selectedReq)}
+                className="btn btn-secondary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', textDecoration: 'none', borderColor: '#93C5FD', color: '#1D4ED8' }}
+                title="Open your email app pre-filled with the client's direct PDF signing link"
+              >
+                <Mail size={13} />
+                <span>Email Client</span>
+              </a>
+
+              <a
+                href={getSignUrl(selectedReq)}
+                target="_blank"
+                rel="noreferrer"
+                className="btn btn-secondary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', textDecoration: 'none' }}
+                title="Preview exactly what the client sees"
+              >
+                <ExternalLink size={13} />
+                <span>Client View</span>
+              </a>
+
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleSavePdfAndSyncDb({ saveToVault: true })}
+                className="btn btn-secondary btn-sm"
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
               >
                 <Save size={14} />
-                <span>{saving ? 'Saving...' : 'Save PDF & Sync to DB'}</span>
+                <span>{saving ? 'Saving...' : 'Save to DB'}</span>
               </button>
 
               <button
@@ -455,23 +528,11 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                 disabled={saving}
                 onClick={() => handleSavePdfAndSyncDb({ saveToVault: true, downloadMode: 'signudoc' })}
                 className="btn btn-secondary btn-sm"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', borderColor: '#93C5FD', color: '#1D4ED8' }}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
                 title="Download completed PDF with values filled and signature box ready for SignuDoc"
               >
                 <Download size={14} />
-                <span>Download for SignuDoc</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => handleSavePdfAndSyncDb({ saveToVault: false, downloadMode: 'fillable' })}
-                className="btn btn-secondary btn-sm"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                title="Download with native AcroForm boxes still editable"
-              >
-                <Download size={13} />
-                <span>Editable PDF</span>
+                <span>For SignuDoc</span>
               </button>
 
               <button

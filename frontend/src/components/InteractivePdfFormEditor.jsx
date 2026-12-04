@@ -64,7 +64,18 @@ function pdfRectToViewportBox(rect, viewport) {
   };
 }
 
-function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValue }) {
+function PdfPageCanvas({
+  pdfDoc,
+  pageNumber,
+  scale,
+  fields,
+  values,
+  onChangeValue,
+  mode = 'broker',
+  signaturePreviewUrl = null,
+  typedSignaturePreview = '',
+  onClickSignatureBox = null,
+}) {
   const canvasRef = useRef(null);
   const [viewportInfo, setViewportInfo] = useState(null);
 
@@ -185,12 +196,69 @@ function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValu
           const box = toBoxStyle(field.rect);
           if (!box) return null;
 
-          // Signature box — show clean SignuDoc signature placeholder
+          // Signature box — interactive for client signing, placeholder for broker
           if (field.field_type === 'signature') {
+            if (mode === 'client') {
+              const hasSig = Boolean(signaturePreviewUrl || (typedSignaturePreview && typedSignaturePreview.trim()));
+              return (
+                <button
+                  key={field.name}
+                  type="button"
+                  onClick={() => onClickSignatureBox?.()}
+                  title={hasSig ? 'Click to update your signature' : 'Click here to sign'}
+                  style={{
+                    position: 'absolute',
+                    left: `${box.left}px`,
+                    top: `${box.top}px`,
+                    width: `${box.width}px`,
+                    height: `${box.height}px`,
+                    padding: '2px 6px',
+                    background: hasSig ? 'rgba(255, 255, 255, 0.96)' : 'rgba(219, 234, 254, 0.9)',
+                    border: hasSig ? '1.5px solid #059669' : '2px dashed #2563EB',
+                    borderRadius: '4px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '6px',
+                    color: '#1D4ED8',
+                    fontSize: `${Math.max(10.5, Math.min(13, box.height * 0.42))}px`,
+                    fontWeight: 800,
+                    overflow: 'hidden',
+                  }}
+                >
+                  {signaturePreviewUrl ? (
+                    <img
+                      src={signaturePreviewUrl}
+                      alt="Your signature"
+                      style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
+                    />
+                  ) : typedSignaturePreview && typedSignaturePreview.trim() ? (
+                    <span
+                      style={{
+                        fontFamily: 'Georgia, "Times New Roman", serif',
+                        fontStyle: 'italic',
+                        fontSize: `${Math.max(14, Math.min(24, box.height * 0.68))}px`,
+                        color: '#0F172A',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {typedSignaturePreview}
+                    </span>
+                  ) : (
+                    <>
+                      <PenTool size={13} />
+                      <span>Click Here to Sign</span>
+                    </>
+                  )}
+                </button>
+              );
+            }
+
             return (
               <div
                 key={field.name}
-                title="Signature area (completed by client via SignuDoc)"
+                title="Signature area (client signs here)"
                 style={{
                   position: 'absolute',
                   left: `${box.left}px`,
@@ -211,7 +279,7 @@ function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValu
                 }}
               >
                 <PenTool size={12} />
-                <span>SignuDoc Signature Box</span>
+                <span>Client Signature Box</span>
               </div>
             );
           }
@@ -311,10 +379,20 @@ function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValu
   );
 }
 
-function InteractivePdfFormEditorInner({ requestId, fields, values, onChangeValue }) {
+function InteractivePdfFormEditorInner({
+  requestId = null,
+  publicToken = null,
+  mode = 'broker',
+  fields,
+  values,
+  onChangeValue,
+  signaturePreviewUrl = null,
+  typedSignaturePreview = '',
+  onClickSignatureBox = null,
+}) {
   const [pdfDoc, setPdfDoc] = useState(null);
   const [numPages, setNumPages] = useState(0);
-  const [scale, setScale] = useState(1.35);
+  const [scale, setScale] = useState(() => (typeof window !== 'undefined' && window.innerWidth < 760 ? 0.92 : 1.35));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -326,7 +404,9 @@ function InteractivePdfFormEditorInner({ requestId, fields, values, onChangeValu
       setLoading(true);
       setError(null);
       try {
-        const buf = await esignApi.fetchBlankPdfArrayBuffer(requestId);
+        const buf = publicToken
+          ? await esignApi.fetchPublicBlankPdfArrayBuffer(publicToken)
+          : await esignApi.fetchBlankPdfArrayBuffer(requestId);
         if (!active) return;
         const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
         loadedDoc = await loadingTask.promise;
@@ -344,7 +424,7 @@ function InteractivePdfFormEditorInner({ requestId, fields, values, onChangeValu
       }
     };
 
-    if (requestId) {
+    if (publicToken || requestId) {
       loadPdf();
     }
     return () => {
@@ -353,7 +433,7 @@ function InteractivePdfFormEditorInner({ requestId, fields, values, onChangeValu
         loadedDoc?.destroy();
       } catch {}
     };
-  }, [requestId]);
+  }, [requestId, publicToken]);
 
   if (loading) {
     return (
@@ -391,7 +471,15 @@ function InteractivePdfFormEditorInner({ requestId, fields, values, onChangeValu
         }}
       >
         <div style={{ fontSize: '12px', color: '#475569' }}>
-          <strong style={{ color: '#0F172A' }}>Direct PDF Form Editing:</strong> Click any shaded box on the carrier PDF below to type or check Yes/No. Hover any box to see its field label.
+          {mode === 'client' ? (
+            <>
+              <strong style={{ color: '#0F172A' }}>Review &amp; Edit Directly on the Form:</strong> Click any shaded box to update figures or check Yes/No, then click <strong>Click Here to Sign</strong> at the bottom.
+            </>
+          ) : (
+            <>
+              <strong style={{ color: '#0F172A' }}>Direct PDF Form Editing:</strong> Click any shaded box on the carrier PDF below to type or check Yes/No. Hover any box to see its field label.
+            </>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
           <button
@@ -428,7 +516,7 @@ function InteractivePdfFormEditorInner({ requestId, fields, values, onChangeValu
       </div>
 
       {/* Scrollable Rendered PDF Pages */}
-      <div style={{ padding: '20px 16px', overflowX: 'auto', maxHeight: '880px', overflowY: 'auto' }}>
+      <div style={{ padding: '20px 16px', overflowX: 'auto', maxHeight: mode === 'client' ? 'none' : '880px', overflowY: mode === 'client' ? 'visible' : 'auto' }}>
         {Array.from({ length: numPages }, (_, i) => (
           <PdfPageCanvas
             key={i + 1}
@@ -438,6 +526,10 @@ function InteractivePdfFormEditorInner({ requestId, fields, values, onChangeValu
             fields={fields}
             values={values}
             onChangeValue={onChangeValue}
+            mode={mode}
+            signaturePreviewUrl={signaturePreviewUrl}
+            typedSignaturePreview={typedSignaturePreview}
+            onClickSignatureBox={onClickSignatureBox}
           />
         ))}
       </div>
