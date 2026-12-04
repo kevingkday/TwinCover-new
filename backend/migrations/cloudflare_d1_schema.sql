@@ -271,3 +271,20 @@ CREATE INDEX IF NOT EXISTS idx_signature_requests_token ON signature_requests(to
 CREATE INDEX IF NOT EXISTS idx_signature_requests_submission_id ON signature_requests(submission_id);
 CREATE INDEX IF NOT EXISTS idx_signature_requests_broker_id ON signature_requests(broker_id);
 CREATE INDEX IF NOT EXISTS idx_signature_requests_status ON signature_requests(status);
+
+-- 14. Carrier Form Templates Library (Reusable Fillable Carrier PDFs)
+CREATE TABLE IF NOT EXISTS carrier_form_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    carrier_name TEXT,
+    specialty_line TEXT NOT NULL DEFAULT 'general_commercial',
+    filename TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    fields_schema_json TEXT NOT NULL DEFAULT '[]',
+    legal_notice_text TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_carrier_form_templates_user_id ON carrier_form_templates(user_id);

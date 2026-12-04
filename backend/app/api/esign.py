@@ -26,6 +26,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.entities import (
+    CarrierFormTemplate,
     Client,
     EvidenceArtifact,
     SignatureRequest,
@@ -33,8 +34,10 @@ from app.models.entities import (
     User,
 )
 from app.schemas.schemas import (
+    CarrierFormTemplateResponse,
     PublicSignaturePageResponse,
     PublicSignatureSubmitRequest,
+    SaveCompletedPdfRequest,
     SignatureRequestResponse,
     SignatureRequestUpdate,
 )
@@ -90,6 +93,99 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
     }
 
 
+def _serialize_template(tmpl: CarrierFormTemplate) -> Dict[str, Any]:
+    fields = json.loads(tmpl.fields_schema_json or "[]")
+    return {
+        "id": tmpl.id,
+        "user_id": tmpl.user_id,
+        "name": tmpl.name,
+        "carrier_name": tmpl.carrier_name,
+        "specialty_line": tmpl.specialty_line,
+        "filename": tmpl.filename,
+        "field_count": len(fields),
+        "is_acroform": any(f.get("rect") is not None for f in fields),
+        "created_at": tmpl.created_at,
+        "updated_at": tmpl.updated_at,
+    }
+
+
+# ==============================================================================
+# Reusable Carrier Fillable PDF Library (`/api/esign/templates`)
+# ==============================================================================
+
+@router.get("/templates", response_model=List[CarrierFormTemplateResponse])
+def list_carrier_form_templates(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List reusable fillable carrier PDF forms saved by this broker."""
+    rows = (
+        db.query(CarrierFormTemplate)
+        .filter(CarrierFormTemplate.user_id == current_user.id)
+        .order_by(CarrierFormTemplate.updated_at.desc())
+        .all()
+    )
+    return [_serialize_template(r) for r in rows]
+
+
+@router.post("/templates", response_model=CarrierFormTemplateResponse, status_code=status.HTTP_201_CREATED)
+async def upload_carrier_form_template(
+    pdf_file: UploadFile = File(...),
+    name: Optional[str] = Form(None),
+    carrier_name: Optional[str] = Form(None),
+    specialty_line: str = Form("general_commercial"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Save a blank fillable carrier PDF into the broker's reusable Carrier Form Library."""
+    pdf_bytes = await pdf_file.read()
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please upload a valid PDF file.")
+
+    orig_name = os.path.basename(pdf_file.filename or "carrier_form.pdf")
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", orig_name)
+    lib_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, "carrier_forms", f"user_{current_user.id}")
+    os.makedirs(lib_dir, exist_ok=True)
+    file_path = os.path.join(lib_dir, f"tmpl_{uuid.uuid4().hex[:10]}_{safe_name}")
+    with open(file_path, "wb") as f:
+        f.write(pdf_bytes)
+
+    fields_schema, _is_acro, legal_notice = pdf_esign_service.extract_acroform_fields(pdf_bytes)
+    tmpl = CarrierFormTemplate(
+        user_id=current_user.id,
+        name=(name or "").strip() or os.path.splitext(orig_name)[0].replace("_", " "),
+        carrier_name=(carrier_name or "").strip() or None,
+        specialty_line=(specialty_line or "general_commercial").strip(),
+        filename=orig_name,
+        file_path=file_path,
+        fields_schema_json=json.dumps(fields_schema),
+        legal_notice_text=legal_notice,
+    )
+    db.add(tmpl)
+    db.commit()
+    db.refresh(tmpl)
+    return _serialize_template(tmpl)
+
+
+@router.delete("/templates/{template_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_carrier_form_template(
+    template_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete a saved carrier form template."""
+    tmpl = (
+        db.query(CarrierFormTemplate)
+        .filter(CarrierFormTemplate.id == template_id, CarrierFormTemplate.user_id == current_user.id)
+        .first()
+    )
+    if not tmpl:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Carrier form template not found.")
+    db.delete(tmpl)
+    db.commit()
+    return None
+
+
 @router.get("/submissions/{submission_id}/requests", response_model=List[SignatureRequestResponse])
 def list_submission_signature_requests(
     submission_id: int,
@@ -124,8 +220,12 @@ def list_submission_signature_requests(
 )
 async def create_signature_request(
     submission_id: int,
-    blank_pdf: UploadFile = File(...),
+    blank_pdf: Optional[UploadFile] = File(None),
     prior_pdf: Optional[UploadFile] = File(None),
+    template_id: Optional[int] = Form(None),
+    save_as_template: bool = Form(False),
+    template_name: Optional[str] = Form(None),
+    carrier_name: Optional[str] = Form(None),
     prior_artifact_id: Optional[int] = Form(None),
     title: Optional[str] = Form(None),
     signer_name: Optional[str] = Form(None),
@@ -137,9 +237,9 @@ async def create_signature_request(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Upload a blank carrier renewal PDF (plus optional prior-year PDF or Evidence Vault PDF),
-    extract all fillable AcroForm fields, pre-fill via client profile + local qwen2.5vl:7b,
-    and create a shareable client Fill & Sign request.
+    Create a fillable carrier PDF session on a submission — either from a saved Carrier Form Template
+    (`template_id`) or a newly uploaded blank PDF (optionally saving it to the Carrier Form Library).
+    Automatically pre-fills from Client profile + previously saved DB values for this client.
     """
     sub = (
         db.query(Submission)
@@ -150,21 +250,65 @@ async def create_signature_request(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found.")
 
     client_obj = db.query(Client).filter(Client.id == sub.client_id).first()
-    blank_bytes = await blank_pdf.read()
+    esign_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{sub.id}", "esign")
+    os.makedirs(esign_dir, exist_ok=True)
+
+    blank_bytes = b""
+    orig_blank_name = "renewal_application.pdf"
+    if template_id is not None:
+        tmpl = (
+            db.query(CarrierFormTemplate)
+            .filter(CarrierFormTemplate.id == template_id, CarrierFormTemplate.user_id == current_user.id)
+            .first()
+        )
+        if not tmpl or not os.path.exists(tmpl.file_path):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Carrier form template not found.")
+        with open(tmpl.file_path, "rb") as f:
+            blank_bytes = f.read()
+        orig_blank_name = tmpl.filename
+        if not title:
+            title = f"{tmpl.name} — {client_obj.name if client_obj else sub.title}"
+    elif blank_pdf is not None:
+        blank_bytes = await blank_pdf.read()
+        orig_blank_name = os.path.basename(blank_pdf.filename or "renewal_application.pdf")
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please either select a saved Carrier Form Template or upload a blank PDF.",
+        )
+
     if not blank_bytes or not blank_bytes.startswith(b"%PDF"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please upload a valid PDF file for the blank renewal form.",
         )
 
-    esign_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{sub.id}", "esign")
-    os.makedirs(esign_dir, exist_ok=True)
-
-    orig_blank_name = os.path.basename(blank_pdf.filename or "renewal_application.pdf")
     safe_blank = re.sub(r"[^a-zA-Z0-9._-]", "_", orig_blank_name)
     blank_path = os.path.join(esign_dir, f"blank_{uuid.uuid4().hex[:10]}_{safe_blank}")
     with open(blank_path, "wb") as f:
         f.write(blank_bytes)
+
+    # Optionally save newly uploaded blank PDF into the broker's reusable Carrier Form Library
+    if save_as_template and template_id is None:
+        lib_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, "carrier_forms", f"user_{current_user.id}")
+        os.makedirs(lib_dir, exist_ok=True)
+        lib_path = os.path.join(lib_dir, f"tmpl_{uuid.uuid4().hex[:10]}_{safe_blank}")
+        with open(lib_path, "wb") as f:
+            f.write(blank_bytes)
+        t_fields, _t_acro, t_notice = pdf_esign_service.extract_acroform_fields(blank_bytes)
+        db.add(
+            CarrierFormTemplate(
+                user_id=current_user.id,
+                name=(template_name or "").strip() or os.path.splitext(orig_blank_name)[0].replace("_", " "),
+                carrier_name=(carrier_name or "").strip() or None,
+                specialty_line=sub.specialty_line or "general_commercial",
+                filename=orig_blank_name,
+                file_path=lib_path,
+                fields_schema_json=json.dumps(t_fields),
+                legal_notice_text=t_notice,
+            )
+        )
+        db.commit()
 
     prior_bytes: Optional[bytes] = None
     prior_path: Optional[str] = None
@@ -345,6 +489,295 @@ def void_signature_request(
     db.commit()
     db.refresh(req)
     return _serialize_request(req, db)
+
+
+@router.get("/requests/{request_id}/blank.pdf")
+def get_broker_blank_pdf(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Stream the original blank carrier PDF for the interactive in-PDF canvas editor."""
+    req = (
+        db.query(SignatureRequest)
+        .filter(SignatureRequest.id == request_id, SignatureRequest.broker_id == current_user.id)
+        .first()
+    )
+    if not req or not req.blank_pdf_path or not os.path.exists(req.blank_pdf_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Blank PDF not found.")
+    return FileResponse(
+        path=req.blank_pdf_path,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"'},
+    )
+
+
+@router.post("/requests/{request_id}/save-pdf")
+def save_completed_pdf_and_sync_db(
+    request_id: int,
+    payload: SaveCompletedPdfRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """
+    Save values typed directly onto the PDF into TwinCover's database (for automatic future
+    renewal pre-fill) AND generate the completed carrier PDF (saved to Evidence Vault & ready
+    for SignuDoc signature handoff).
+    """
+    req = (
+        db.query(SignatureRequest)
+        .filter(SignatureRequest.id == request_id, SignatureRequest.broker_id == current_user.id)
+        .first()
+    )
+    if not req:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Signature request not found.")
+    if not req.blank_pdf_path or not os.path.exists(req.blank_pdf_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Blank PDF file missing.")
+
+    fields_schema = json.loads(req.fields_schema_json or "[]")
+    vals = payload.values or {}
+    for f in fields_schema:
+        if f["name"] in vals:
+            f["value"] = vals[f["name"]]
+
+    if payload.title is not None and payload.title.strip():
+        req.title = payload.title.strip()
+    if payload.signer_name is not None:
+        req.signer_name = payload.signer_name.strip() or None
+    if payload.signer_email is not None:
+        req.signer_email = payload.signer_email.strip() or None
+    if payload.signer_position is not None:
+        req.signer_position = payload.signer_position.strip() or None
+
+    req.fields_schema_json = json.dumps(fields_schema)
+    req.filled_values_json = json.dumps(vals)
+    db.commit()
+
+    with open(req.blank_pdf_path, "rb") as f:
+        blank_bytes = f.read()
+    is_acroform = any(f.get("rect") is not None for f in fields_schema)
+
+    completed_bytes = pdf_esign_service.render_filled_preview_pdf(
+        blank_pdf_bytes=blank_bytes,
+        fields_schema=fields_schema,
+        is_acroform=is_acroform,
+        current_values=vals,
+        signer_name=req.signer_name,
+        signer_position=req.signer_position,
+        signed_date=payload.signed_date,
+    )
+    completed_sha256 = hashlib.sha256(completed_bytes).hexdigest()
+
+    artifact_id = req.signed_artifact_id
+    if payload.save_to_vault:
+        vault_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{req.submission_id}")
+        os.makedirs(vault_dir, exist_ok=True)
+        base_name = re.sub(r"[^a-zA-Z0-9._-]", "_", os.path.splitext(req.blank_pdf_filename)[0])
+        completed_filename = f"{base_name}_COMPLETED.pdf"
+        dest_path = os.path.join(vault_dir, f"immutable_{uuid.uuid4().hex[:10]}_{completed_filename}")
+        with open(dest_path, "wb") as f:
+            f.write(completed_bytes)
+
+        summary_lines = [f"Completed Carrier Form: {req.title}"]
+        for f_item in fields_schema:
+            v = vals.get(f_item["name"], f_item.get("value"))
+            if v not in (None, "", False):
+                summary_lines.append(f"{f_item['label']}: {v}")
+
+        art = EvidenceArtifact(
+            submission_id=req.submission_id,
+            client_id=req.client_id,
+            broker_id=current_user.id,
+            artifact_type="pdf",
+            file_path=dest_path,
+            raw_text_or_transcript=json.dumps({
+                "artifact_type": "pdf",
+                "filename": completed_filename,
+                "document_type": "application",
+                "document_type_label": "Completed Carrier Form (Ready for SignuDoc)",
+                "text": "\n".join(summary_lines),
+                "segments": [
+                    {
+                        "reference": completed_filename,
+                        "text": "\n".join(summary_lines)[:3000],
+                    }
+                ],
+                "engine": "TwinCover Direct PDF Form Editor",
+            }),
+            metadata_json=json.dumps({
+                "original_filename": completed_filename,
+                "content_type": "application/pdf",
+                "file_size": len(completed_bytes),
+                "sha256_hash": completed_sha256,
+                "is_immutable": True,
+                "source": "direct_pdf_editor",
+                "signature_request_id": req.id,
+            }),
+        )
+        db.add(art)
+        db.commit()
+        db.refresh(art)
+        artifact_id = art.id
+        req.signed_artifact_id = art.id
+        db.commit()
+
+    db.refresh(req)
+    return {
+        "status": "saved",
+        "sha256": completed_sha256,
+        "artifact_id": artifact_id,
+        "request": _serialize_request(req, db),
+    }
+
+
+@router.get("/requests/{request_id}/completed.pdf")
+def download_completed_pdf_for_signudoc(
+    request_id: int,
+    mode: str = "signudoc",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Download the completed carrier PDF ready for SignuDoc (`mode=signudoc`, clean flattened text
+    leaving signature box open) or editable AcroForm (`mode=fillable`).
+    """
+    req = (
+        db.query(SignatureRequest)
+        .filter(SignatureRequest.id == request_id, SignatureRequest.broker_id == current_user.id)
+        .first()
+    )
+    if not req or not req.blank_pdf_path or not os.path.exists(req.blank_pdf_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PDF file not found.")
+
+    with open(req.blank_pdf_path, "rb") as f:
+        blank_bytes = f.read()
+    fields_schema = json.loads(req.fields_schema_json or "[]")
+    is_acroform = any(f.get("rect") is not None for f in fields_schema)
+    saved_vals = json.loads(req.filled_values_json or "{}") if req.filled_values_json else {
+        f["name"]: f.get("value", "") for f in fields_schema
+    }
+
+    if mode == "fillable":
+        pdf_bytes = pdf_esign_service.fill_native_acroform_pdf(
+            blank_pdf_bytes=blank_bytes,
+            fields_schema=fields_schema,
+            current_values=saved_vals,
+            signer_name=req.signer_name,
+            signer_position=req.signer_position,
+        )
+        suffix = "FILLABLE"
+    else:
+        pdf_bytes = pdf_esign_service.render_filled_preview_pdf(
+            blank_pdf_bytes=blank_bytes,
+            fields_schema=fields_schema,
+            is_acroform=is_acroform,
+            current_values=saved_vals,
+            signer_name=req.signer_name,
+            signer_position=req.signer_position,
+        )
+        suffix = "FOR_SIGNUDOC"
+
+    base = os.path.splitext(req.blank_pdf_filename)[0]
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{base}_{suffix}.pdf"'},
+    )
+
+
+@router.post("/requests/{request_id}/send-signudoc")
+async def send_completed_pdf_to_signudoc(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """
+    Push the completed carrier PDF straight to a self-hosted SignuDoc instance via its REST API
+    (`SIGNUDOC_API_URL` + `SIGNUDOC_API_KEY` in `backend/.env`).
+    """
+    if not settings.SIGNUDOC_API_URL or not settings.SIGNUDOC_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="SignuDoc API is not configured yet. Add SIGNUDOC_API_URL and SIGNUDOC_API_KEY to backend/.env (or use 'Download PDF for SignuDoc' to upload manually).",
+        )
+
+    req = (
+        db.query(SignatureRequest)
+        .filter(SignatureRequest.id == request_id, SignatureRequest.broker_id == current_user.id)
+        .first()
+    )
+    if not req or not req.blank_pdf_path or not os.path.exists(req.blank_pdf_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Signature request PDF not found.")
+    if not req.signer_email:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please enter the signer's email address before sending to SignuDoc.")
+
+    with open(req.blank_pdf_path, "rb") as f:
+        blank_bytes = f.read()
+    fields_schema = json.loads(req.fields_schema_json or "[]")
+    is_acroform = any(f.get("rect") is not None for f in fields_schema)
+    saved_vals = json.loads(req.filled_values_json or "{}") if req.filled_values_json else {
+        f["name"]: f.get("value", "") for f in fields_schema
+    }
+    completed_bytes = pdf_esign_service.render_filled_preview_pdf(
+        blank_pdf_bytes=blank_bytes,
+        fields_schema=fields_schema,
+        is_acroform=is_acroform,
+        current_values=saved_vals,
+        signer_name=req.signer_name,
+        signer_position=req.signer_position,
+    )
+
+    import base64 as _b64
+    import httpx as _httpx
+
+    base_url = settings.SIGNUDOC_API_URL.rstrip("/")
+    headers = {
+        "Authorization": f"Bearer {settings.SIGNUDOC_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    envelope_payload = {
+        "title": req.title,
+        "message": req.broker_note or "Please review and sign your completed renewal application.",
+        "document": {
+            "filename": f"{os.path.splitext(req.blank_pdf_filename)[0]}_COMPLETED.pdf",
+            "contentBase64": _b64.b64encode(completed_bytes).decode("ascii"),
+        },
+        "signers": [
+            {
+                "name": req.signer_name or "Applicant",
+                "email": req.signer_email,
+                "role": "Applicant",
+            }
+        ],
+        "metadata": {
+            "twincover_request_id": str(req.id),
+            "twincover_submission_id": str(req.submission_id),
+        },
+    }
+    try:
+        async with _httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(f"{base_url}/api/v1/envelopes", headers=headers, json=envelope_payload)
+        if resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"SignuDoc API returned {resp.status_code}: {resp.text[:240]}",
+            )
+        signudoc_data = resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not reach SignuDoc at {base_url}: {exc}",
+        )
+
+    req.status = "sent"
+    db.commit()
+    return {
+        "status": "sent_to_signudoc",
+        "signudoc_response": signudoc_data,
+        "request": _serialize_request(req, db),
+    }
 
 
 @router.get("/requests/{request_id}/preview.pdf")

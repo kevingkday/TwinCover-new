@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     INTAKE_WEBHOOK_SECRET: str = "twincover-intake-webhook-secret-change-in-prod-2026"
     EDGE_INTAKE_QUEUE_URL: Optional[str] = None
 
+    # Optional SignuDoc Integration (Self-Hosted MIT E-Signature Handoff)
+    SIGNUDOC_API_URL: Optional[str] = None
+    SIGNUDOC_API_KEY: Optional[str] = None
+    SIGNUDOC_WEBHOOK_SECRET: Optional[str] = None
+
     # CORS
     CORS_ORIGINS: List[str] = [
         "http://localhost:5173",

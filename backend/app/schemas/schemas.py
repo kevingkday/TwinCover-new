@@ -650,6 +650,7 @@ class SignatureFieldSchema(BaseModel):
     field_type: str = "text"  # text, textarea, checkbox, radio, dropdown, signature, date
     page: int = 1
     rect: Optional[List[float]] = None
+    widget_rects: Optional[Dict[str, Any]] = None
     options: Optional[List[str]] = None
     on_value: Optional[str] = None
     value: Optional[Any] = ""
@@ -658,6 +659,29 @@ class SignatureFieldSchema(BaseModel):
     required: bool = False
     requires_confirmation: bool = False
     section: str = "Application Details"
+
+
+class CarrierFormTemplateResponse(BaseModel):
+    id: int
+    user_id: int
+    name: str
+    carrier_name: Optional[str] = None
+    specialty_line: str = "general_commercial"
+    filename: str
+    field_count: int = 0
+    is_acroform: bool = True
+    created_at: datetime
+    updated_at: datetime
+
+
+class SaveCompletedPdfRequest(BaseModel):
+    values: Dict[str, Any] = {}
+    signer_name: Optional[str] = None
+    signer_email: Optional[str] = None
+    signer_position: Optional[str] = None
+    signed_date: Optional[str] = None
+    title: Optional[str] = None
+    save_to_vault: bool = True
 
 
 class SignatureRequestUpdate(BaseModel):

@@ -349,3 +349,26 @@ class SignatureRequest(Base):
     submission = relationship("Submission")
     client = relationship("Client")
     broker = relationship("User")
+
+
+class CarrierFormTemplate(Base):
+    """
+    Reusable Carrier Fillable PDF Library (`carrier_form_templates`).
+    Brokers upload blank fillable carrier applications once (SPG Canada, Intact, Cansure, BOR, etc.)
+    and reuse them across any client/submission with automatic DB pre-filling.
+    """
+    __tablename__ = "carrier_form_templates"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    carrier_name = Column(String(255), nullable=True)
+    specialty_line = Column(String(100), nullable=False, default="general_commercial")
+    filename = Column(String(255), nullable=False)
+    file_path = Column(String(500), nullable=False)
+    fields_schema_json = Column(Text, nullable=False, default="[]")
+    legal_notice_text = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    user = relationship("User")

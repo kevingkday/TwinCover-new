@@ -775,6 +775,85 @@ class PdfEsignService:
             logger.warning(f"Unable to decode drawn signature PNG: {exc}")
             return None
 
+    def fill_native_acroform_pdf(
+        self,
+        blank_pdf_bytes: bytes,
+        fields_schema: List[Dict[str, Any]],
+        current_values: Optional[Dict[str, Any]] = None,
+        signer_name: Optional[str] = None,
+        signer_position: Optional[str] = None,
+        signed_date: Optional[str] = None,
+    ) -> bytes:
+        """
+        Populate values directly into the PDF's native AcroForm fields (keeping them editable)
+        so the PDF can be opened directly in Adobe/Chrome/SignuDoc with native form fields intact.
+        """
+        reader = PdfReader(io.BytesIO(blank_pdf_bytes))
+        writer = PdfWriter()
+        writer.clone_document_from_reader(reader)
+        vals = current_values or {}
+
+        # Build field-name -> PDF value dict per page
+        per_page_updates: Dict[int, Dict[str, Any]] = {}
+        for f in fields_schema:
+            ftype = f.get("field_type", "text")
+            if ftype == "signature":
+                continue
+            fname = f["name"]
+            page_idx = max(0, int(f.get("page", 1)) - 1)
+            val = vals.get(fname, f.get("value", ""))
+
+            low = f"{fname} {f.get('label', '')}".lower()
+            if ftype == "date" and signed_date and not val:
+                val = signed_date
+            elif f.get("section") == "Applicant Signature & Declaration" and ftype == "text":
+                if any(k in low for k in ("print name", "printed name", "applicant name")) and signer_name and not val:
+                    val = signer_name
+                elif "position" in low and signer_position and not val:
+                    val = signer_position
+
+            # Handle merged Yes/No checkbox pairs (`checkbox1__checkbox2`)
+            if ftype == "radio" and "__" in fname:
+                yes_name, no_name = fname.split("__", 1)
+                on_val = f.get("on_value") or "Yes"
+                if not on_val.startswith("/"):
+                    on_val = f"/{on_val}"
+                chosen = str(val or "").strip().lower()
+                if chosen == "yes":
+                    per_page_updates.setdefault(page_idx, {})[yes_name] = on_val
+                    per_page_updates.setdefault(page_idx, {})[no_name] = "/Off"
+                elif chosen == "no":
+                    per_page_updates.setdefault(page_idx, {})[yes_name] = "/Off"
+                    per_page_updates.setdefault(page_idx, {})[no_name] = on_val
+                continue
+
+            if ftype == "checkbox":
+                on_val = f.get("on_value") or "Yes"
+                if not on_val.startswith("/"):
+                    on_val = f"/{on_val}"
+                checked = val in (True, "true", "True", "yes", "Yes", "1", f.get("on_value"))
+                per_page_updates.setdefault(page_idx, {})[fname] = on_val if checked else "/Off"
+                continue
+
+            if val is not None and str(val).strip() != "":
+                per_page_updates.setdefault(page_idx, {})[fname] = str(val).strip()
+
+        for page_idx, field_map in per_page_updates.items():
+            if page_idx < len(writer.pages) and field_map:
+                try:
+                    writer.update_page_form_field_values(
+                        writer.pages[page_idx],
+                        field_map,
+                        auto_regenerate=False,
+                    )
+                except Exception as exc:
+                    logger.warning(f"AcroForm native fill warning on page {page_idx + 1}: {exc}")
+
+        writer.set_need_appearances_writer(True)
+        out_buf = io.BytesIO()
+        writer.write(out_buf)
+        return out_buf.getvalue()
+
     def render_filled_preview_pdf(
         self,
         blank_pdf_bytes: bytes,

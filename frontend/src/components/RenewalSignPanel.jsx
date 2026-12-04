@@ -3,7 +3,7 @@ import {
   FileText,
   PenTool,
   Upload,
-  Sparkles,
+  FolderOpen,
   Copy,
   Check,
   ExternalLink,
@@ -13,16 +13,25 @@ import {
   Clock,
   Mail,
   Save,
-  Eye,
+  Send,
+  Trash2,
   AlertCircle,
+  List,
+  FileCheck2,
 } from 'lucide-react';
 import { esignApi } from '../api/esignApi';
+import InteractivePdfFormEditor from './InteractivePdfFormEditor';
 
 export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
+  const [templates, setTemplates] = useState([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [requests, setRequests] = useState([]);
   const [loading, setLoading] = useState(true);
+
+  // Active in-PDF editing session
   const [selectedReq, setSelectedReq] = useState(null);
-  const [editableFields, setEditableFields] = useState([]);
+  const [editorMode, setEditorMode] = useState('pdf'); // 'pdf' | 'list'
+  const [fieldValues, setFieldValues] = useState({});
   const [editMeta, setEditMeta] = useState({
     title: '',
     signer_name: '',
@@ -31,27 +40,37 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     broker_note: '',
   });
 
-  // Upload form state
+  // Upload new carrier PDF state
   const [blankPdf, setBlankPdf] = useState(null);
+  const [saveAsTemplate, setSaveAsTemplate] = useState(true);
+  const [templateName, setTemplateName] = useState('');
+  const [carrierName, setCarrierName] = useState('');
+
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [sendingSignuDoc, setSendingSignuDoc] = useState(false);
   const [error, setError] = useState(null);
+  const [successMsg, setSuccessMsg] = useState(null);
   const [copiedKey, setCopiedKey] = useState(null);
 
-  const loadRequests = async () => {
+  const loadTemplatesAndRequests = async () => {
     if (!submission?.id) return;
     setLoading(true);
     try {
-      const list = await esignApi.listRequests(submission.id);
-      setRequests(list || []);
+      const [tmpls, reqs] = await Promise.all([
+        esignApi.listTemplates().catch(() => []),
+        esignApi.listRequests(submission.id).catch(() => []),
+      ]);
+      setTemplates(tmpls || []);
+      setRequests(reqs || []);
       if (selectedReq) {
-        const refreshed = (list || []).find((r) => r.id === selectedReq.id);
+        const refreshed = (reqs || []).find((r) => r.id === selectedReq.id);
         if (refreshed) {
           syncSelectedRequest(refreshed);
         }
       }
     } catch (err) {
-      console.error('Failed to load signature requests:', err);
+      console.error('Failed to load carrier forms/requests:', err);
     } finally {
       setLoading(false);
     }
@@ -59,7 +78,13 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
 
   const syncSelectedRequest = (req) => {
     setSelectedReq(req);
-    setEditableFields(req?.fields || []);
+    const vals = {};
+    for (const f of req?.fields || []) {
+      vals[f.name] = (req?.filled_values && req.filled_values[f.name] !== undefined)
+        ? req.filled_values[f.name]
+        : (f.value ?? (f.field_type === 'checkbox' ? false : ''));
+    }
+    setFieldValues(vals);
     setEditMeta({
       title: req?.title || '',
       signer_name: req?.signer_name || '',
@@ -71,7 +96,9 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
 
   useEffect(() => {
     setSelectedReq(null);
-    loadRequests();
+    setSuccessMsg(null);
+    setError(null);
+    loadTemplatesAndRequests();
   }, [submission?.id]);
 
   const handleCopy = async (text, key) => {
@@ -89,84 +116,145 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     setTimeout(() => setCopiedKey(null), 2200);
   };
 
-  const handleCreate = async (e) => {
-    e.preventDefault();
-    if (!blankPdf) {
-      setError('Please select this year’s blank carrier renewal PDF.');
-      return;
-    }
+  const handleOpenFromTemplate = async () => {
+    if (!selectedTemplateId) return;
     setCreating(true);
     setError(null);
+    setSuccessMsg(null);
     try {
       const created = await esignApi.createRequest(submission.id, {
-        blankPdf,
+        templateId: Number(selectedTemplateId),
       });
-      setBlankPdf(null);
-      await loadRequests();
+      await loadTemplatesAndRequests();
       syncSelectedRequest(created);
+      setEditorMode('pdf');
+      setSuccessMsg('Loaded saved carrier form and auto-filled known client & prior-year values.');
     } catch (err) {
-      setError(err.message || 'Failed to parse PDF and create signing request.');
+      setError(err.message || 'Failed to open carrier form template.');
     } finally {
       setCreating(false);
     }
   };
 
-  const handleOpenBrokerFilledPreview = async (downloadOnly = false) => {
+  const handleUploadNewForm = async (e) => {
+    e.preventDefault();
+    if (!blankPdf) {
+      setError('Please choose a blank fillable carrier PDF.');
+      return;
+    }
+    setCreating(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const created = await esignApi.createRequest(submission.id, {
+        blankPdf,
+        saveAsTemplate,
+        templateName: templateName.trim(),
+        carrierName: carrierName.trim(),
+      });
+      setBlankPdf(null);
+      setTemplateName('');
+      setCarrierName('');
+      await loadTemplatesAndRequests();
+      syncSelectedRequest(created);
+      setEditorMode('pdf');
+      setSuccessMsg(
+        saveAsTemplate
+          ? 'Carrier PDF loaded and saved to your reusable Carrier Form Library.'
+          : 'Carrier PDF loaded and ready to fill directly on screen.'
+      );
+    } catch (err) {
+      setError(err.message || 'Failed to load carrier PDF.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleDeleteTemplate = async (templateId) => {
+    if (!window.confirm('Remove this blank form from your Carrier Form Library?')) return;
+    try {
+      await esignApi.deleteTemplate(templateId);
+      if (String(selectedTemplateId) === String(templateId)) {
+        setSelectedTemplateId('');
+      }
+      await loadTemplatesAndRequests();
+    } catch (err) {
+      setError(err.message || 'Failed to delete template.');
+    }
+  };
+
+  const handleChangeFieldValue = (fieldName, value) => {
+    setFieldValues((prev) => ({ ...prev, [fieldName]: value }));
+    setSuccessMsg(null);
+  };
+
+  const handleSavePdfAndSyncDb = async ({ saveToVault = true, downloadMode = null } = {}) => {
     if (!selectedReq) return;
     setSaving(true);
     setError(null);
+    setSuccessMsg(null);
     try {
-      // Save latest broker edits first so the preview PDF reflects them immediately
-      const updated = await esignApi.updateRequest(selectedReq.id, {
-        ...editMeta,
-        fields: editableFields,
-        status: selectedReq.status,
+      const res = await esignApi.saveCompletedPdf(selectedReq.id, {
+        values: fieldValues,
+        title: editMeta.title,
+        signer_name: editMeta.signer_name,
+        signer_email: editMeta.signer_email,
+        signer_position: editMeta.signer_position,
+        save_to_vault: saveToVault,
       });
-      syncSelectedRequest(updated);
-      const blob = await esignApi.fetchBrokerPreviewBlob(updated.id);
-      const url = window.URL.createObjectURL(blob);
-      if (downloadOnly) {
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${updated.blank_pdf_filename.replace(/\.pdf$/i, '')}_PREFILLED.pdf`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => window.URL.revokeObjectURL(url), 2000);
+      syncSelectedRequest(res.request);
+      await loadTemplatesAndRequests();
+      if (saveToVault && onSubmissionRefresh) {
+        onSubmissionRefresh();
+      }
+      if (downloadMode) {
+        const base = selectedReq.blank_pdf_filename.replace(/\.pdf$/i, '');
+        const suffix = downloadMode === 'fillable' ? 'FILLABLE' : 'FOR_SIGNUDOC';
+        await esignApi.downloadCompletedPdf(selectedReq.id, downloadMode, `${base}_${suffix}.pdf`);
+        setSuccessMsg(`Saved values to database and downloaded ${base}_${suffix}.pdf.`);
       } else {
-        window.open(url, '_blank', 'noopener,noreferrer');
+        setSuccessMsg('Saved all PDF values to database and archived completed PDF in Evidence Vault (ready for SignuDoc).');
       }
     } catch (err) {
-      setError(err.message || 'Unable to generate pre-filled PDF preview.');
+      setError(err.message || 'Failed to save completed PDF.');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleSaveAndActivate = async (activate = false) => {
+  const handleSendToSignuDoc = async () => {
     if (!selectedReq) return;
-    setSaving(true);
+    setSendingSignuDoc(true);
     setError(null);
+    setSuccessMsg(null);
     try {
-      const updated = await esignApi.updateRequest(selectedReq.id, {
-        ...editMeta,
-        fields: editableFields,
-        status: activate ? 'sent' : selectedReq.status,
+      // Save latest PDF edits to DB first
+      await esignApi.saveCompletedPdf(selectedReq.id, {
+        values: fieldValues,
+        title: editMeta.title,
+        signer_name: editMeta.signer_name,
+        signer_email: editMeta.signer_email,
+        signer_position: editMeta.signer_position,
+        save_to_vault: true,
       });
-      await loadRequests();
-      syncSelectedRequest(updated);
+      await esignApi.sendToSignuDoc(selectedReq.id);
+      await loadTemplatesAndRequests();
+      setSuccessMsg('Completed PDF sent to SignuDoc for client signature!');
     } catch (err) {
-      setError(err.message || 'Failed to save changes.');
+      setError(err.message || 'Failed to send to SignuDoc.');
     } finally {
-      setSaving(false);
+      setSendingSignuDoc(false);
     }
   };
 
   const handleVoid = async (reqId) => {
-    if (!window.confirm('Void this client signing link? The client will no longer be able to use it.')) return;
+    if (!window.confirm('Archive/void this form session?')) return;
     try {
       await esignApi.voidRequest(reqId);
-      await loadRequests();
+      if (selectedReq?.id === reqId) {
+        setSelectedReq(null);
+      }
+      await loadTemplatesAndRequests();
     } catch (err) {
       alert('Failed to void request: ' + (err.message || err));
     }
@@ -174,40 +262,26 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
 
   const getSignUrl = (req) => `${window.location.origin}/sign/${req.token}`;
 
-  const getClientEmailDraft = (req) => {
-    const url = getSignUrl(req);
-    const greet = req.signer_name ? `Hi ${req.signer_name},` : 'Hello,';
-    return (
-      `Subject: Action Required: Pre-Filled Renewal Application Ready to Sign — ${req.client_name || submission.client_name}\n\n` +
-      `${greet}\n\n` +
-      `To save you from printing, scanning, and re-typing last year's details, we have pre-filled your renewal application (${req.blank_pdf_filename}) online.\n\n` +
-      `Please click the secure link below to review the pre-filled numbers, update this year's estimate if needed, confirm the declaration questions, and sign from your phone or computer (takes about 60 seconds):\n\n` +
-      `${url}\n\n` +
-      `Once you click Submit, your signed copy will automatically file back into our system so we can submit to the underwriter right away.\n\n` +
-      `Thank you!`
-    );
-  };
-
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
-      {/* Top Card: Upload Blank PDF + Optional Prior-Year PDF */}
+      {/* Top Card: Carrier Fillable Form Library + Upload */}
       <div className="glass-panel" style={{ padding: '20px 24px' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <div style={{ width: '34px', height: '34px', borderRadius: '9px', background: '#EFF6FF', border: '1px solid #BFDBFE', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#2563EB' }}>
-              <PenTool size={17} />
+              <FileCheck2 size={18} />
             </div>
             <div>
               <h3 style={{ fontSize: '16px', fontWeight: 800, color: '#0F172A', margin: 0 }}>
-                Pre-Filled Client Renewal &amp; Sovereign E-Sign
+                Carrier Fillable PDF Forms &amp; SignuDoc Handoff
               </h3>
               <p style={{ fontSize: '12.5px', color: '#64748B', margin: '2px 0 0 0' }}>
-                Upload any blank carrier renewal PDF. TwinCover extracts all labeled form fields, auto-fills from your saved client history, lets you enter/edit values once, and generates a zero-login client signing link.
+                Select a saved carrier PDF (or upload a new one), fill values directly inside the PDF itself, save all answers to the database for next year, and send to SignuDoc for signature.
               </p>
             </div>
           </div>
           <span className="badge badge-verified" style={{ fontSize: '11px' }}>
-            $0/mo • Saved to DB + SHA-256 Audit Seal
+            Direct PDF Editing • Auto-Saved to DB
           </span>
         </div>
 
@@ -218,285 +292,354 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
           </div>
         )}
 
-        <form onSubmit={handleCreate} style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-          <div style={{ flex: 1, minWidth: '280px', padding: '12px 14px', borderRadius: '10px', background: '#F8FAFC', border: '1px dashed #93C5FD' }}>
-            <label style={{ display: 'block', fontSize: '12px', fontWeight: 700, color: '#0F172A', marginBottom: '6px' }}>
-              Upload Blank Renewal / Application PDF *
-            </label>
-            <input
-              type="file"
-              accept=".pdf,application/pdf"
-              onChange={(e) => setBlankPdf(e.target.files?.[0] || null)}
-              style={{ fontSize: '12.5px', width: '100%' }}
-            />
-            {blankPdf && (
-              <div style={{ fontSize: '11.5px', color: '#1D4ED8', marginTop: '4px', fontWeight: 600 }}>
-                Selected: {blankPdf.name}
+        {successMsg && (
+          <div style={{ marginBottom: '14px', padding: '10px 12px', borderRadius: '8px', background: '#ECFDF5', border: '1px solid #A7F3D0', color: '#065F46', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <CheckCircle2 size={16} />
+            <span>{successMsg}</span>
+          </div>
+        )}
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px' }}>
+          {/* Option 1: Pick from Saved Carrier Form Library */}
+          <div style={{ padding: '14px', borderRadius: '10px', background: '#F8FAFC', border: '1px solid #E2E8F0' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 700, color: '#0F172A', marginBottom: '8px' }}>
+              <FolderOpen size={15} color="#2563EB" />
+              <span>1. Pick from Saved Carrier Forms ({templates.length})</span>
+            </div>
+
+            {templates.length === 0 ? (
+              <div style={{ fontSize: '12px', color: '#64748B', lineHeight: 1.5 }}>
+                No carrier forms saved yet. Upload a blank carrier PDF on the right with <strong>Save to Library</strong> checked — next time you can open it in 1 click.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <select
+                    className="form-select"
+                    value={selectedTemplateId}
+                    onChange={(e) => setSelectedTemplateId(e.target.value)}
+                    style={{ flex: 1, fontSize: '12.5px', padding: '7px 10px' }}
+                  >
+                    <option value="">Choose a carrier PDF form...</option>
+                    {templates.map((t) => (
+                      <option key={t.id} value={String(t.id)}>
+                        {t.carrier_name ? `${t.carrier_name} — ` : ''}{t.name} ({t.field_count} fields)
+                      </option>
+                    ))}
+                  </select>
+                  {selectedTemplateId && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTemplate(Number(selectedTemplateId))}
+                      className="btn btn-ghost btn-sm"
+                      style={{ color: '#DC2626', padding: '6px' }}
+                      title="Delete selected template from library"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={creating || !selectedTemplateId}
+                  onClick={handleOpenFromTemplate}
+                  className="btn btn-primary btn-sm"
+                  style={{ alignSelf: 'flex-start', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <FileText size={14} />
+                  <span>{creating ? 'Loading PDF...' : 'Open Carrier Form on This Deal'}</span>
+                </button>
               </div>
             )}
           </div>
 
-          <button
-            type="submit"
-            disabled={creating || !blankPdf}
-            className="btn btn-primary"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '11px 18px' }}
-          >
-            <Sparkles size={15} />
-            <span>{creating ? 'Extracting PDF Form Fields...' : 'Extract Form Fields'}</span>
-          </button>
-        </form>
+          {/* Option 2: Upload New Fillable Carrier PDF */}
+          <form onSubmit={handleUploadNewForm} style={{ padding: '14px', borderRadius: '10px', background: '#F8FAFC', border: '1px dashed #93C5FD' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 700, color: '#0F172A', marginBottom: '8px' }}>
+              <Upload size={15} color="#2563EB" />
+              <span>2. Upload Fillable Carrier PDF</span>
+            </div>
+
+            <input
+              type="file"
+              accept=".pdf,application/pdf"
+              onChange={(e) => {
+                const file = e.target.files?.[0] || null;
+                setBlankPdf(file);
+                if (file && !templateName) {
+                  setTemplateName(file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' '));
+                }
+              }}
+              style={{ fontSize: '12px', width: '100%', marginBottom: '8px' }}
+            />
+
+            {blankPdf && (
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
+                <input
+                  type="text"
+                  className="form-input"
+                  style={{ fontSize: '12px', padding: '5px 8px' }}
+                  value={carrierName}
+                  onChange={(e) => setCarrierName(e.target.value)}
+                  placeholder="Carrier (e.g. SPG Canada)"
+                />
+                <input
+                  type="text"
+                  className="form-input"
+                  style={{ fontSize: '12px', padding: '5px 8px' }}
+                  value={templateName}
+                  onChange={(e) => setTemplateName(e.target.value)}
+                  placeholder="Form name"
+                />
+              </div>
+            )}
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#334155', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={saveAsTemplate}
+                  onChange={(e) => setSaveAsTemplate(e.target.checked)}
+                  style={{ accentColor: '#2563EB' }}
+                />
+                <span>Save to Carrier Form Library</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={creating || !blankPdf}
+                className="btn btn-primary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              >
+                <FileText size={14} />
+                <span>{creating ? 'Loading...' : 'Open in PDF Editor'}</span>
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
 
-      {/* Review & Send Editor for Selected Request */}
-      {selectedReq && selectedReq.status !== 'signed' && selectedReq.status !== 'voided' && (
+      {/* Active Direct In-PDF Editor */}
+      {selectedReq && selectedReq.status !== 'voided' && (
         <div className="glass-panel" style={{ padding: '20px 24px', borderColor: '#93C5FD' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '14px', paddingBottom: '10px', borderBottom: '1px solid #E2E8F0' }}>
+          {/* Action Header */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '14px', paddingBottom: '12px', borderBottom: '1px solid #E2E8F0' }}>
             <div>
-              <h4 style={{ fontSize: '15.5px', fontWeight: 800, color: '#0F172A', margin: 0 }}>
-                Review Pre-Filled Values &amp; Share Client Link
-              </h4>
-              <p style={{ fontSize: '12px', color: '#64748B', margin: '2px 0 0 0' }}>
-                Detected {editableFields.length} fields from <strong>{selectedReq.blank_pdf_filename}</strong> ({selectedReq.is_acroform ? 'Native AcroForm PDF' : 'Flat PDF'}). Edit any value below before sending.
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <h4 style={{ fontSize: '16px', fontWeight: 800, color: '#0F172A', margin: 0 }}>
+                  {selectedReq.title}
+                </h4>
+                <span className="badge badge-blue" style={{ fontSize: '11px' }}>
+                  {selectedReq.blank_pdf_filename}
+                </span>
+              </div>
+              <p style={{ fontSize: '12px', color: '#64748B', margin: '3px 0 0 0' }}>
+                Type directly inside the PDF boxes below. Clicking <strong>Save PDF &amp; Sync to DB</strong> saves every value to your client database for future renewals and prepares the completed PDF for SignuDoc.
               </p>
             </div>
-            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => handleOpenBrokerFilledPreview(false)}
-                className="btn btn-secondary btn-sm"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                title="Save edits and preview your numbers stamped inside the official carrier PDF"
-              >
-                <Eye size={13} color="#2563EB" /> Preview Filled PDF
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => handleOpenBrokerFilledPreview(true)}
-                className="btn btn-secondary btn-sm"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                title="Download pre-filled official carrier PDF (ready for SignuDoc or email)"
-              >
-                <Download size={13} /> Download Pre-Filled PDF
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => handleSaveAndActivate(false)}
-                className="btn btn-secondary btn-sm"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              >
-                <Save size={13} /> Save Draft
-              </button>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => handleSaveAndActivate(true)}
+                onClick={() => handleSavePdfAndSyncDb({ saveToVault: true })}
                 className="btn btn-primary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              >
+                <Save size={14} />
+                <span>{saving ? 'Saving...' : 'Save PDF & Sync to DB'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleSavePdfAndSyncDb({ saveToVault: true, downloadMode: 'signudoc' })}
+                className="btn btn-secondary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', borderColor: '#93C5FD', color: '#1D4ED8' }}
+                title="Download completed PDF with values filled and signature box ready for SignuDoc"
+              >
+                <Download size={14} />
+                <span>Download for SignuDoc</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleSavePdfAndSyncDb({ saveToVault: false, downloadMode: 'fillable' })}
+                className="btn btn-secondary btn-sm"
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                title="Download with native AcroForm boxes still editable"
               >
-                <CheckCircle2 size={13} /> {saving ? 'Saving...' : 'Save & Activate Link'}
+                <Download size={13} />
+                <span>Editable PDF</span>
               </button>
-            </div>
-          </div>
 
-          {/* Shareable Link Strip */}
-          <div style={{ padding: '12px 14px', borderRadius: '10px', background: '#EFF6FF', border: '1px solid #BFDBFE', marginBottom: '16px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
-            <div style={{ fontSize: '12px', color: '#1E3A8A', wordBreak: 'break-all' }}>
-              <strong>Client Signing Link:</strong>{' '}
-              <code style={{ fontFamily: 'var(--font-mono)', fontWeight: 700 }}>{getSignUrl(selectedReq)}</code>
-            </div>
-            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               <button
                 type="button"
-                onClick={() => handleCopy(getSignUrl(selectedReq), `link_${selectedReq.id}`)}
-                className="btn btn-primary btn-sm"
-                style={{ fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-              >
-                {copiedKey === `link_${selectedReq.id}` ? <Check size={12} /> : <Copy size={12} />}
-                <span>{copiedKey === `link_${selectedReq.id}` ? 'Copied Link!' : 'Copy Link'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleCopy(getClientEmailDraft(selectedReq), `email_${selectedReq.id}`)}
+                disabled={sendingSignuDoc || saving}
+                onClick={handleSendToSignuDoc}
                 className="btn btn-secondary btn-sm"
-                style={{ fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#0F172A', color: '#FFFFFF', borderColor: '#0F172A' }}
+                title="Push completed PDF directly to your connected SignuDoc instance via API"
               >
-                {copiedKey === `email_${selectedReq.id}` ? <Check size={12} /> : <Mail size={12} />}
-                <span>{copiedKey === `email_${selectedReq.id}` ? 'Email Copied!' : 'Copy Client Email'}</span>
+                <Send size={13} />
+                <span>{sendingSignuDoc ? 'Sending...' : 'Send to SignuDoc'}</span>
               </button>
-              <a
-                href={getSignUrl(selectedReq)}
-                target="_blank"
-                rel="noreferrer"
-                className="btn btn-secondary btn-sm"
-                style={{ fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '5px', textDecoration: 'none' }}
-              >
-                <ExternalLink size={12} /> Open Page
-              </a>
             </div>
           </div>
 
-          {/* Signer Details */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '10px', marginBottom: '14px' }}>
-            <div>
-              <label className="form-label" style={{ fontSize: '11.5px' }}>Signer Name</label>
-              <input
-                type="text"
-                className="form-input"
-                style={{ fontSize: '12.5px', padding: '6px 9px' }}
-                value={editMeta.signer_name}
-                onChange={(e) => setEditMeta((p) => ({ ...p, signer_name: e.target.value }))}
-              />
-            </div>
-            <div>
-              <label className="form-label" style={{ fontSize: '11.5px' }}>Position / Title</label>
-              <input
-                type="text"
-                className="form-input"
-                style={{ fontSize: '12.5px', padding: '6px 9px' }}
-                value={editMeta.signer_position}
-                onChange={(e) => setEditMeta((p) => ({ ...p, signer_position: e.target.value }))}
-              />
-            </div>
-            <div>
-              <label className="form-label" style={{ fontSize: '11.5px' }}>Signer Email</label>
-              <input
-                type="email"
-                className="form-input"
-                style={{ fontSize: '12.5px', padding: '6px 9px' }}
-                value={editMeta.signer_email}
-                onChange={(e) => setEditMeta((p) => ({ ...p, signer_email: e.target.value }))}
-              />
-            </div>
-          </div>
-
-          <div style={{ marginBottom: '16px' }}>
-            <label className="form-label" style={{ fontSize: '11.5px' }}>Message Shown to Client</label>
-            <textarea
-              rows={2}
-              className="form-textarea"
-              style={{ fontSize: '12.5px' }}
-              value={editMeta.broker_note}
-              onChange={(e) => setEditMeta((p) => ({ ...p, broker_note: e.target.value }))}
-            />
-          </div>
-
-          {/* Pre-Filled PDF Fields Grouped by Section */}
-          {(() => {
-            const visibleFields = editableFields.filter((f) => f.field_type !== 'signature');
-            const secOrder = [];
-            const secMap = {};
-            for (const f of visibleFields) {
-              const s = f.section || 'Application Details';
-              if (!secMap[s]) {
-                secMap[s] = [];
-                secOrder.push(s);
-              }
-              secMap[s].push(f);
-            }
-            return (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                {secOrder.map((secName) => (
-                  <div key={secName}>
-                    <div style={{ fontSize: '12.5px', fontWeight: 800, color: '#0F172A', marginBottom: '8px', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
-                      {secName}
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' }}>
-                      {secMap[secName].map((field) => {
-                        const isWide = field.field_type === 'radio' || field.field_type === 'textarea' || field.label.length > 48;
-                        return (
-                          <div
-                            key={field.name}
-                            style={{
-                              gridColumn: isWide ? '1 / -1' : 'auto',
-                              padding: '9px 11px',
-                              borderRadius: '8px',
-                              background: field.requires_confirmation ? '#FFFBEB' : '#F8FAFC',
-                              border: `1px solid ${field.requires_confirmation ? '#FDE68A' : '#E2E8F0'}`,
-                            }}
-                          >
-                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '6px', marginBottom: '5px', flexWrap: 'wrap' }}>
-                              <label style={{ fontSize: '12px', fontWeight: 700, color: '#1E293B' }}>
-                                {field.label}
-                              </label>
-                              {field.source_hint && (
-                                <span style={{ fontSize: '10px', color: '#2563EB', fontWeight: 600 }}>{field.source_hint}</span>
-                              )}
-                            </div>
-                            {field.field_type === 'checkbox' ? (
-                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(field.value)}
-                                  onChange={(e) => {
-                                    const next = [...editableFields];
-                                    const realIdx = next.findIndex((x) => x.name === field.name);
-                                    if (realIdx >= 0) next[realIdx] = { ...next[realIdx], value: e.target.checked };
-                                    setEditableFields(next);
-                                  }}
-                                />
-                                <span>{Boolean(field.value) ? 'Checked' : 'Unchecked (client confirms)'}</span>
-                              </label>
-                            ) : field.field_type === 'radio' || field.field_type === 'dropdown' ? (
-                              <select
-                                className="form-select"
-                                style={{ fontSize: '12px', padding: '5px 8px' }}
-                                value={field.value ?? ''}
-                                onChange={(e) => {
-                                  const next = [...editableFields];
-                                  const realIdx = next.findIndex((x) => x.name === field.name);
-                                  if (realIdx >= 0) next[realIdx] = { ...next[realIdx], value: e.target.value };
-                                  setEditableFields(next);
-                                }}
-                              >
-                                <option value="">Leave blank (client confirms Yes/No)</option>
-                                {(field.options || ['Yes', 'No']).map((opt) => (
-                                  <option key={opt} value={opt}>
-                                    {opt}
-                                  </option>
-                                ))}
-                              </select>
-                            ) : (
-                              <input
-                                type="text"
-                                className="form-input"
-                                style={{ fontSize: '12.5px', padding: '6px 9px' }}
-                                value={field.value ?? ''}
-                                onChange={(e) => {
-                                  const next = [...editableFields];
-                                  const realIdx = next.findIndex((x) => x.name === field.name);
-                                  if (realIdx >= 0) next[realIdx] = { ...next[realIdx], value: e.target.value };
-                                  setEditableFields(next);
-                                }}
-                                placeholder={field.requires_confirmation ? 'Left blank for client confirmation' : 'Enter value to pre-fill...'}
-                              />
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ))}
+          {/* Signer Contact Row & Editor View Toggle */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: '12px', marginBottom: '14px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px', flex: 1, minWidth: '300px' }}>
+              <div>
+                <label className="form-label" style={{ fontSize: '11px' }}>Signer Name</label>
+                <input
+                  type="text"
+                  className="form-input"
+                  style={{ fontSize: '12px', padding: '5px 8px' }}
+                  value={editMeta.signer_name}
+                  onChange={(e) => setEditMeta((p) => ({ ...p, signer_name: e.target.value }))}
+                  placeholder="Applicant full name"
+                />
               </div>
-            );
-          })()}
+              <div>
+                <label className="form-label" style={{ fontSize: '11px' }}>Position / Title</label>
+                <input
+                  type="text"
+                  className="form-input"
+                  style={{ fontSize: '12px', padding: '5px 8px' }}
+                  value={editMeta.signer_position}
+                  onChange={(e) => setEditMeta((p) => ({ ...p, signer_position: e.target.value }))}
+                  placeholder="e.g. Medical Director"
+                />
+              </div>
+              <div>
+                <label className="form-label" style={{ fontSize: '11px' }}>Signer Email (for SignuDoc)</label>
+                <input
+                  type="email"
+                  className="form-input"
+                  style={{ fontSize: '12px', padding: '5px 8px' }}
+                  value={editMeta.signer_email}
+                  onChange={(e) => setEditMeta((p) => ({ ...p, signer_email: e.target.value }))}
+                  placeholder="client@company.ca"
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <button
+                type="button"
+                onClick={() => setEditorMode('pdf')}
+                className={`btn btn-sm ${editorMode === 'pdf' ? 'btn-primary' : 'btn-secondary'}`}
+                style={{ fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              >
+                <FileText size={13} /> Fill Directly on PDF
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditorMode('list')}
+                className={`btn btn-sm ${editorMode === 'list' ? 'btn-primary' : 'btn-secondary'}`}
+                style={{ fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+              >
+                <List size={13} /> Saved DB Values ({selectedReq.fields?.length || 0})
+              </button>
+            </div>
+          </div>
+
+          {editorMode === 'pdf' ? (
+            <InteractivePdfFormEditor
+              requestId={selectedReq.id}
+              fields={selectedReq.fields || []}
+              values={fieldValues}
+              onChangeValue={handleChangeFieldValue}
+            />
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              {/* Optional Built-In Client Sign Link */}
+              <div style={{ padding: '10px 14px', borderRadius: '8px', background: '#EFF6FF', border: '1px solid #BFDBFE', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                <div style={{ fontSize: '12px', color: '#1E3A8A' }}>
+                  <strong>Optional Built-In TwinCover Sign Link:</strong>{' '}
+                  <code style={{ fontFamily: 'var(--font-mono)' }}>{getSignUrl(selectedReq)}</code>
+                </div>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(getSignUrl(selectedReq), `link_${selectedReq.id}`)}
+                    className="btn btn-secondary btn-sm"
+                    style={{ fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                  >
+                    {copiedKey === `link_${selectedReq.id}` ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copiedKey === `link_${selectedReq.id}` ? 'Copied' : 'Copy Link'}</span>
+                  </button>
+                  <a
+                    href={getSignUrl(selectedReq)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn btn-secondary btn-sm"
+                    style={{ fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px', textDecoration: 'none' }}
+                  >
+                    <ExternalLink size={12} /> Open
+                  </a>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' }}>
+                {(selectedReq.fields || [])
+                  .filter((f) => f.field_type !== 'signature')
+                  .map((field) => (
+                    <div key={field.name} style={{ padding: '8px 10px', borderRadius: '8px', background: '#F8FAFC', border: '1px solid #E2E8F0' }}>
+                      <div style={{ fontSize: '11.5px', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
+                        {field.label}
+                      </div>
+                      {field.field_type === 'radio' ? (
+                        <select
+                          className="form-select"
+                          style={{ fontSize: '12px', padding: '5px 8px' }}
+                          value={fieldValues[field.name] ?? ''}
+                          onChange={(e) => handleChangeFieldValue(field.name, e.target.value)}
+                        >
+                          <option value="">Not selected</option>
+                          {(field.options || ['Yes', 'No']).map((opt) => (
+                            <option key={opt} value={opt}>{opt}</option>
+                          ))}
+                        </select>
+                      ) : field.field_type === 'checkbox' ? (
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(fieldValues[field.name])}
+                            onChange={(e) => handleChangeFieldValue(field.name, e.target.checked)}
+                          />
+                          <span>{Boolean(fieldValues[field.name]) ? 'Checked' : 'Unchecked'}</span>
+                        </label>
+                      ) : (
+                        <input
+                          type="text"
+                          className="form-input"
+                          style={{ fontSize: '12px', padding: '5px 8px' }}
+                          value={fieldValues[field.name] ?? ''}
+                          onChange={(e) => handleChangeFieldValue(field.name, e.target.value)}
+                        />
+                      )}
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* Existing Signature Requests List */}
+      {/* Existing Forms / Requests on This Submission */}
       <div className="glass-panel" style={{ padding: '20px 24px' }}>
         <h4 style={{ fontSize: '15px', fontWeight: 700, color: '#0F172A', margin: '0 0 12px 0' }}>
-          Renewal &amp; Application Signature Requests ({requests.length})
+          Carrier Forms on This Deal ({requests.length})
         </h4>
 
         {loading ? (
-          <div style={{ fontSize: '13px', color: '#64748B', padding: '16px 0' }}>Loading signature requests...</div>
+          <div style={{ fontSize: '13px', color: '#64748B', padding: '12px 0' }}>Loading forms...</div>
         ) : requests.length === 0 ? (
-          <div style={{ fontSize: '13px', color: '#64748B', padding: '16px 0' }}>
-            No signature links created for this deal yet. Upload a blank carrier PDF above to generate your first pre-filled client signing link.
+          <div style={{ fontSize: '13px', color: '#64748B', padding: '12px 0' }}>
+            No carrier forms opened on this deal yet. Pick a saved carrier form or upload a fillable PDF above.
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -504,7 +647,7 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
               <div
                 key={req.id}
                 style={{
-                  padding: '14px 16px',
+                  padding: '12px 16px',
                   borderRadius: '10px',
                   background: selectedReq?.id === req.id ? '#EFF6FF' : '#F8FAFC',
                   border: `1px solid ${selectedReq?.id === req.id ? '#93C5FD' : '#E2E8F0'}`,
@@ -512,20 +655,20 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   flexWrap: 'wrap',
-                  gap: '12px',
+                  gap: '10px',
                 }}
               >
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                     <FileText size={15} color="#2563EB" />
-                    <span style={{ fontSize: '14px', fontWeight: 700, color: '#0F172A' }}>{req.title}</span>
+                    <span style={{ fontSize: '13.5px', fontWeight: 700, color: '#0F172A' }}>{req.title}</span>
                     {req.status === 'signed' ? (
                       <span className="badge badge-verified" style={{ fontSize: '11px' }}>
                         <CheckCircle2 size={11} /> Signed &amp; Vaulted
                       </span>
                     ) : req.status === 'voided' ? (
                       <span className="badge" style={{ fontSize: '11px', background: '#F1F5F9', color: '#64748B' }}>
-                        Voided
+                        Archived
                       </span>
                     ) : (
                       <span className="badge badge-pending" style={{ fontSize: '11px' }}>
@@ -533,8 +676,8 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                       </span>
                     )}
                   </div>
-                  <div style={{ fontSize: '12px', color: '#64748B', marginTop: '4px' }}>
-                    {req.signer_name || 'Signer TBD'} {req.signer_email ? `(${req.signer_email})` : ''} · {req.fields?.length || 0} fields
+                  <div style={{ fontSize: '12px', color: '#64748B', marginTop: '3px' }}>
+                    {req.blank_pdf_filename} · {req.signer_name || 'Signer TBD'}
                     {req.signed_at && ` · Signed ${new Date(req.signed_at).toLocaleString()}`}
                   </div>
                 </div>
@@ -558,27 +701,35 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                     <>
                       <button
                         type="button"
-                        onClick={() => syncSelectedRequest(req)}
-                        className="btn btn-secondary btn-sm"
-                        style={{ fontSize: '12px' }}
+                        onClick={() => {
+                          syncSelectedRequest(req);
+                          setEditorMode('pdf');
+                        }}
+                        className="btn btn-primary btn-sm"
+                        style={{ fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                       >
-                        Review / Edit
+                        <PenTool size={12} /> Open in PDF Editor
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleCopy(getSignUrl(req), `row_${req.id}`)}
-                        className="btn btn-primary btn-sm"
-                        style={{ fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                        onClick={() =>
+                          esignApi.downloadCompletedPdf(
+                            req.id,
+                            'signudoc',
+                            `${req.blank_pdf_filename.replace(/\.pdf$/i, '')}_FOR_SIGNUDOC.pdf`
+                          )
+                        }
+                        className="btn btn-secondary btn-sm"
+                        style={{ fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
                       >
-                        {copiedKey === `row_${req.id}` ? <Check size={12} /> : <Copy size={12} />}
-                        <span>{copiedKey === `row_${req.id}` ? 'Copied' : 'Copy Link'}</span>
+                        <Download size={12} /> For SignuDoc
                       </button>
                       <button
                         type="button"
                         onClick={() => handleVoid(req.id)}
                         className="btn btn-ghost btn-sm"
                         style={{ fontSize: '12px', color: '#DC2626' }}
-                        title="Void signing link"
+                        title="Archive form"
                       >
                         <XCircle size={13} />
                       </button>

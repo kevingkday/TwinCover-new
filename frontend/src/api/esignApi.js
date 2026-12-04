@@ -3,6 +3,29 @@ import { apiRequest } from './apiClient';
 const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
 
 export const esignApi = {
+  // Reusable Carrier Form Library
+  async listTemplates() {
+    return apiRequest('/esign/templates');
+  },
+
+  async uploadTemplate({ pdfFile, name = '', carrierName = '', specialtyLine = 'general_commercial' }) {
+    const formData = new FormData();
+    formData.append('pdf_file', pdfFile);
+    if (name.trim()) formData.append('name', name.trim());
+    if (carrierName.trim()) formData.append('carrier_name', carrierName.trim());
+    formData.append('specialty_line', specialtyLine || 'general_commercial');
+    return apiRequest('/esign/templates', {
+      method: 'POST',
+      body: formData,
+    });
+  },
+
+  async deleteTemplate(templateId) {
+    return apiRequest(`/esign/templates/${templateId}`, {
+      method: 'DELETE',
+    });
+  },
+
   async listRequests(submissionId) {
     return apiRequest(`/esign/submissions/${submissionId}/requests`);
   },
@@ -10,7 +33,11 @@ export const esignApi = {
   async createRequest(
     submissionId,
     {
-      blankPdf,
+      blankPdf = null,
+      templateId = null,
+      saveAsTemplate = false,
+      templateName = '',
+      carrierName = '',
       priorPdf = null,
       priorArtifactId = null,
       title = '',
@@ -22,7 +49,11 @@ export const esignApi = {
     }
   ) {
     const formData = new FormData();
-    formData.append('blank_pdf', blankPdf);
+    if (blankPdf) formData.append('blank_pdf', blankPdf);
+    if (templateId) formData.append('template_id', String(templateId));
+    if (saveAsTemplate) formData.append('save_as_template', 'true');
+    if (templateName.trim()) formData.append('template_name', templateName.trim());
+    if (carrierName.trim()) formData.append('carrier_name', carrierName.trim());
     if (priorPdf) formData.append('prior_pdf', priorPdf);
     if (priorArtifactId) formData.append('prior_artifact_id', String(priorArtifactId));
     if (title.trim()) formData.append('title', title.trim());
@@ -35,6 +66,40 @@ export const esignApi = {
     return apiRequest(`/esign/submissions/${submissionId}/requests`, {
       method: 'POST',
       body: formData,
+    });
+  },
+
+  async fetchBlankPdfArrayBuffer(requestId) {
+    const blob = await apiRequest(`/esign/requests/${requestId}/blank.pdf`, {
+      responseType: 'blob',
+    });
+    return blob.arrayBuffer();
+  },
+
+  async saveCompletedPdf(requestId, payload) {
+    return apiRequest(`/esign/requests/${requestId}/save-pdf`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async downloadCompletedPdf(requestId, mode = 'signudoc', filename = 'Application_FOR_SIGNUDOC.pdf') {
+    const blob = await apiRequest(`/esign/requests/${requestId}/completed.pdf?mode=${encodeURIComponent(mode)}`, {
+      responseType: 'blob',
+    });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+  },
+
+  async sendToSignuDoc(requestId) {
+    return apiRequest(`/esign/requests/${requestId}/send-signudoc`, {
+      method: 'POST',
     });
   },
 

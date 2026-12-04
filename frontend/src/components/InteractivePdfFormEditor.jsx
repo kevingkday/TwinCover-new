@@ -1,0 +1,395 @@
+import React, { useState, useEffect, useRef } from 'react';
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { ZoomIn, ZoomOut, RotateCcw, RefreshCw, AlertCircle, PenTool } from 'lucide-react';
+import { esignApi } from '../api/esignApi';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+function PdfPageCanvas({ pdfDoc, pageNumber, scale, fields, values, onChangeValue }) {
+  const canvasRef = useRef(null);
+  const [viewportInfo, setViewportInfo] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let renderTask = null;
+
+    const renderPage = async () => {
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+        const viewport = page.getViewport({ scale });
+        const dpr = window.devicePixelRatio || 1;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+
+        canvas.width = Math.floor(viewport.width * dpr);
+        canvas.height = Math.floor(viewport.height * dpr);
+        canvas.style.width = `${viewport.width}px`;
+        canvas.style.height = `${viewport.height}px`;
+
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        renderTask = page.render({
+          canvasContext: ctx,
+          viewport,
+          annotationMode: pdfjsLib.AnnotationMode?.DISABLE ?? 0,
+        });
+        await renderTask.promise;
+        if (!cancelled) {
+          setViewportInfo({ viewport, width: viewport.width, height: viewport.height });
+        }
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') {
+          console.error(`Failed to render PDF page ${pageNumber}:`, err);
+        }
+      }
+    };
+
+    renderPage();
+    return () => {
+      cancelled = true;
+      try {
+        renderTask?.cancel();
+      } catch {}
+    };
+  }, [pdfDoc, pageNumber, scale]);
+
+  const toBoxStyle = (rect) => {
+    if (!viewportInfo?.viewport || !rect || rect.length !== 4) return null;
+    const [vx1, vy1, vx2, vy2] = viewportInfo.viewport.convertToViewportRectangle(rect);
+    const left = Math.min(vx1, vx2);
+    const top = Math.min(vy1, vy2);
+    const width = Math.abs(vx2 - vx1);
+    const height = Math.abs(vy2 - vy1);
+    return { left, top, width, height };
+  };
+
+  const pageFields = (fields || []).filter((f) => Number(f.page || 1) === pageNumber);
+
+  return (
+    <div
+      style={{
+        position: 'relative',
+        margin: '0 auto 20px auto',
+        width: viewportInfo ? `${viewportInfo.width}px` : 'auto',
+        height: viewportInfo ? `${viewportInfo.height}px` : 'auto',
+        boxShadow: '0 6px 24px rgba(15, 23, 42, 0.12)',
+        border: '1px solid #CBD5E1',
+        borderRadius: '4px',
+        background: '#FFFFFF',
+      }}
+    >
+      <canvas ref={canvasRef} style={{ display: 'block' }} />
+
+      {/* 1:1 Interactive AcroForm Inputs Directly Inside the PDF Boxes */}
+      {viewportInfo &&
+        pageFields.map((field) => {
+          const val = values[field.name] ?? field.value ?? '';
+          const tooltip = field.source_hint
+            ? `${field.label} (${field.source_hint})`
+            : field.label;
+
+          // Merged Yes / No radio checkbox pair — render clickable square on EACH box!
+          if (field.field_type === 'radio' && field.widget_rects) {
+            return Object.entries(field.widget_rects).map(([optLabel, info]) => {
+              if (Number(info.page || 1) !== pageNumber) return null;
+              const box = toBoxStyle(info.rect);
+              if (!box) return null;
+              const isSelected = String(val || '').toLowerCase() === optLabel.toLowerCase();
+              return (
+                <button
+                  key={`${field.name}_${optLabel}`}
+                  type="button"
+                  title={`${field.label} — Select "${optLabel}"`}
+                  onClick={() => onChangeValue(field.name, isSelected ? '' : optLabel)}
+                  style={{
+                    position: 'absolute',
+                    left: `${box.left}px`,
+                    top: `${box.top}px`,
+                    width: `${Math.max(14, box.width)}px`,
+                    height: `${Math.max(14, box.height)}px`,
+                    padding: 0,
+                    margin: 0,
+                    background: isSelected ? 'rgba(37, 99, 235, 0.14)' : 'rgba(239, 246, 255, 0.65)',
+                    border: isSelected ? '1.5px solid #2563EB' : '1px solid rgba(37, 99, 235, 0.45)',
+                    borderRadius: '2px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: `${Math.max(11, Math.min(16, box.height * 0.85))}px`,
+                    fontWeight: 800,
+                    color: '#0F172A',
+                    lineHeight: 1,
+                  }}
+                >
+                  {isSelected ? '✓' : ''}
+                </button>
+              );
+            });
+          }
+
+          const box = toBoxStyle(field.rect);
+          if (!box) return null;
+
+          // Signature box — show clean SignuDoc signature placeholder
+          if (field.field_type === 'signature') {
+            return (
+              <div
+                key={field.name}
+                title="Signature area (completed by client via SignuDoc)"
+                style={{
+                  position: 'absolute',
+                  left: `${box.left}px`,
+                  top: `${box.top}px`,
+                  width: `${box.width}px`,
+                  height: `${box.height}px`,
+                  background: 'rgba(239, 246, 255, 0.55)',
+                  border: '1.5px dashed #2563EB',
+                  borderRadius: '4px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '5px',
+                  color: '#1D4ED8',
+                  fontSize: `${Math.max(10, Math.min(12.5, box.height * 0.38))}px`,
+                  fontWeight: 700,
+                  pointerEvents: 'none',
+                }}
+              >
+                <PenTool size={12} />
+                <span>SignuDoc Signature Box</span>
+              </div>
+            );
+          }
+
+          // Single checkbox
+          if (field.field_type === 'checkbox') {
+            const checked = Boolean(val);
+            return (
+              <button
+                key={field.name}
+                type="button"
+                title={tooltip}
+                onClick={() => onChangeValue(field.name, !checked)}
+                style={{
+                  position: 'absolute',
+                  left: `${box.left}px`,
+                  top: `${box.top}px`,
+                  width: `${Math.max(14, box.width)}px`,
+                  height: `${Math.max(14, box.height)}px`,
+                  padding: 0,
+                  background: checked ? 'rgba(37, 99, 235, 0.14)' : 'rgba(239, 246, 255, 0.65)',
+                  border: checked ? '1.5px solid #2563EB' : '1px solid rgba(37, 99, 235, 0.45)',
+                  borderRadius: '2px',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: `${Math.max(11, Math.min(16, box.height * 0.85))}px`,
+                  fontWeight: 800,
+                  color: '#0F172A',
+                  lineHeight: 1,
+                }}
+              >
+                {checked ? '✓' : ''}
+              </button>
+            );
+          }
+
+          // Multi-line textarea box
+          if (field.field_type === 'textarea' || box.height > 36) {
+            return (
+              <textarea
+                key={field.name}
+                title={tooltip}
+                value={val}
+                onChange={(e) => onChangeValue(field.name, e.target.value)}
+                style={{
+                  position: 'absolute',
+                  left: `${box.left}px`,
+                  top: `${box.top}px`,
+                  width: `${box.width}px`,
+                  height: `${box.height}px`,
+                  padding: '2px 5px',
+                  fontSize: `${Math.max(10, Math.min(13, scale * 9.5))}px`,
+                  fontFamily: 'Helvetica, Arial, sans-serif',
+                  color: '#0F172A',
+                  background: val ? 'rgba(255, 255, 255, 0.92)' : 'rgba(239, 246, 255, 0.72)',
+                  border: '1px solid rgba(37, 99, 235, 0.35)',
+                  borderRadius: '2px',
+                  resize: 'none',
+                  outline: 'none',
+                  boxSizing: 'border-box',
+                }}
+              />
+            );
+          }
+
+          // Standard text / numeric / date input directly inside the PDF cell
+          return (
+            <input
+              key={field.name}
+              type="text"
+              title={tooltip}
+              value={val}
+              onChange={(e) => onChangeValue(field.name, e.target.value)}
+              style={{
+                position: 'absolute',
+                left: `${box.left}px`,
+                top: `${box.top}px`,
+                width: `${box.width}px`,
+                height: `${box.height}px`,
+                padding: '0 5px',
+                fontSize: `${Math.max(10, Math.min(14, box.height * 0.62))}px`,
+                fontFamily: 'Helvetica, Arial, sans-serif',
+                fontWeight: 500,
+                color: '#0F172A',
+                background: val ? 'rgba(255, 255, 255, 0.95)' : 'rgba(239, 246, 255, 0.75)',
+                border: '1px solid rgba(37, 99, 235, 0.35)',
+                borderRadius: '2px',
+                outline: 'none',
+                boxSizing: 'border-box',
+              }}
+            />
+          );
+        })}
+    </div>
+  );
+}
+
+export default function InteractivePdfFormEditor({ requestId, fields, values, onChangeValue }) {
+  const [pdfDoc, setPdfDoc] = useState(null);
+  const [numPages, setNumPages] = useState(0);
+  const [scale, setScale] = useState(1.35);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    let loadedDoc = null;
+
+    const loadPdf = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const buf = await esignApi.fetchBlankPdfArrayBuffer(requestId);
+        if (!active) return;
+        const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+        loadedDoc = await loadingTask.promise;
+        if (!active) {
+          loadedDoc.destroy();
+          return;
+        }
+        setPdfDoc(loadedDoc);
+        setNumPages(loadedDoc.numPages);
+      } catch (err) {
+        if (!active) return;
+        setError(err.message || 'Unable to load carrier PDF into editor.');
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    if (requestId) {
+      loadPdf();
+    }
+    return () => {
+      active = false;
+      try {
+        loadedDoc?.destroy();
+      } catch {}
+    };
+  }, [requestId]);
+
+  if (loading) {
+    return (
+      <div style={{ padding: '48px 20px', textAlign: 'center', color: '#475569', background: '#F1F5F9', borderRadius: '10px', border: '1px solid #E2E8F0' }}>
+        <RefreshCw size={24} className="animate-spin" color="#2563EB" />
+        <div style={{ marginTop: '10px', fontSize: '13.5px', fontWeight: 600 }}>
+          Loading interactive carrier PDF...
+        </div>
+      </div>
+    );
+  }
+
+  if (error || !pdfDoc) {
+    return (
+      <div style={{ padding: '24px', background: '#FEF2F2', border: '1px solid #FECACA', borderRadius: '10px', color: '#991B1B', fontSize: '13px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <AlertCircle size={16} />
+        <span>{error || 'Unable to render interactive PDF.'}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ background: '#F1F5F9', border: '1px solid #CBD5E1', borderRadius: '12px', overflow: 'hidden' }}>
+      {/* Interactive PDF Toolbar */}
+      <div
+        style={{
+          padding: '10px 14px',
+          background: '#FFFFFF',
+          borderBottom: '1px solid #E2E8F0',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '8px',
+        }}
+      >
+        <div style={{ fontSize: '12px', color: '#475569' }}>
+          <strong style={{ color: '#0F172A' }}>Direct PDF Form Editing:</strong> Click any shaded box on the carrier PDF below to type or check Yes/No. Hover any box to see its field label.
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <button
+            type="button"
+            onClick={() => setScale((s) => Math.max(0.85, Number((s - 0.15).toFixed(2))))}
+            className="btn btn-secondary btn-sm"
+            style={{ padding: '4px 8px' }}
+            title="Zoom Out"
+          >
+            <ZoomOut size={14} />
+          </button>
+          <span style={{ fontSize: '12px', fontWeight: 700, color: '#0F172A', minWidth: '46px', textAlign: 'center' }}>
+            {Math.round(scale * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={() => setScale((s) => Math.min(2.2, Number((s + 0.15).toFixed(2))))}
+            className="btn btn-secondary btn-sm"
+            style={{ padding: '4px 8px' }}
+            title="Zoom In"
+          >
+            <ZoomIn size={14} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setScale(1.35)}
+            className="btn btn-ghost btn-sm"
+            style={{ padding: '4px 8px' }}
+            title="Reset Zoom"
+          >
+            <RotateCcw size={13} />
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable Rendered PDF Pages */}
+      <div style={{ padding: '20px 16px', overflowX: 'auto', maxHeight: '880px', overflowY: 'auto' }}>
+        {Array.from({ length: numPages }, (_, i) => (
+          <PdfPageCanvas
+            key={i + 1}
+            pdfDoc={pdfDoc}
+            pageNumber={i + 1}
+            scale={scale}
+            fields={fields}
+            values={values}
+            onChangeValue={onChangeValue}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}

@@ -19,6 +19,7 @@ from app.models.entities import (
     SubmissionJob,
     InboundEmail,
     SignatureRequest,
+    CarrierFormTemplate,
 )
 
 logger = logging.getLogger(__name__)

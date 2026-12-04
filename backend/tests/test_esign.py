@@ -322,3 +322,156 @@ def test_full_native_renewal_fill_and_sign_lifecycle(client: TestClient):
     assert v_resp.json()["status"] == "voided"
     gone = client.get(f"/api/esign/public/{req2['token']}")
     assert gone.status_code == 410
+
+
+def test_carrier_form_library_direct_pdf_save_and_signudoc_export(client: TestClient):
+    """Test reusable Carrier Form Library, direct in-PDF save -> DB sync, and SignuDoc exports."""
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "library_broker@northstarbrokerage.ca",
+            "password": "TwinCover2026!",
+            "full_name": "Kevin Day",
+            "agency_name": "Ocean Falls Insurance Services",
+        },
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    c_resp = client.post(
+        "/api/clients/",
+        json={
+            "name": "Pacific Laser Aesthetics Ltd.",
+            "primary_contact": "Dr. Elena Vance",
+            "email": "elena@pacificlaser.ca",
+        },
+        headers=headers,
+    )
+    assert c_resp.status_code == 201
+    c_id = c_resp.json()["id"]
+
+    sub_resp = client.post(
+        "/api/submissions/",
+        json={
+            "client_id": c_id,
+            "title": "Pacific Laser — SPG Renewal",
+            "specialty_line": "general_commercial",
+        },
+        headers=headers,
+    )
+    assert sub_resp.status_code == 201
+    sub_id = sub_resp.json()["id"]
+
+    # 1. Save a fillable carrier PDF into the Carrier Form Library
+    blank_pdf_bytes = _make_sample_acroform_pdf()
+    tmpl_resp = client.post(
+        "/api/esign/templates",
+        files={"pdf_file": ("SPG_Renewal_Template.pdf", blank_pdf_bytes, "application/pdf")},
+        data={
+            "name": "SPG Canada Renewal Application",
+            "carrier_name": "SPG Canada",
+            "specialty_line": "general_commercial",
+        },
+        headers=headers,
+    )
+    assert tmpl_resp.status_code == 201
+    tmpl = tmpl_resp.json()
+    assert tmpl["name"] == "SPG Canada Renewal Application"
+    assert tmpl["carrier_name"] == "SPG Canada"
+    assert tmpl["is_acroform"] is True
+    assert tmpl["field_count"] >= 4
+    tmpl_id = tmpl["id"]
+
+    # 2. List templates
+    list_resp = client.get("/api/esign/templates", headers=headers)
+    assert list_resp.status_code == 200
+    assert any(t["id"] == tmpl_id for t in list_resp.json())
+
+    # 3. Open the saved template on this deal (no file upload needed)
+    req_resp = client.post(
+        f"/api/esign/submissions/{sub_id}/requests",
+        data={"template_id": str(tmpl_id)},
+        headers=headers,
+    )
+    assert req_resp.status_code == 201
+    req = req_resp.json()
+    req_id = req["id"]
+    assert req["is_acroform"] is True
+
+    # 4. Fetch blank PDF for the direct in-PDF pdfjs-dist canvas editor
+    blank_get = client.get(f"/api/esign/requests/{req_id}/blank.pdf", headers=headers)
+    assert blank_get.status_code == 200
+    assert blank_get.content.startswith(b"%PDF")
+
+    # 5. Save values typed directly into the PDF & sync to DB + Evidence Vault
+    save_resp = client.post(
+        f"/api/esign/requests/{req_id}/save-pdf",
+        json={
+            "values": {
+                "Named_Insured": "Pacific Laser Aesthetics Ltd.",
+                "Domestic_Revenue_Last": "925,000",
+                "Manual_Payroll": "210,000",
+                "Claims_Awareness_No": True,
+                "Position": "Clinic Director",
+                "Printed_Name": "Dr. Elena Vance",
+            },
+            "signer_name": "Dr. Elena Vance",
+            "signer_email": "elena@pacificlaser.ca",
+            "signer_position": "Clinic Director",
+            "save_to_vault": True,
+        },
+        headers=headers,
+    )
+    assert save_resp.status_code == 200
+    save_data = save_resp.json()
+    assert save_data["status"] == "saved"
+    assert len(save_data["sha256"]) == 64
+    assert save_data["artifact_id"] is not None
+    assert save_data["request"]["filled_values"]["Domestic_Revenue_Last"] == "925,000"
+
+    db = TestingSessionLocal()
+    try:
+        art = db.query(EvidenceArtifact).filter(EvidenceArtifact.id == save_data["artifact_id"]).first()
+        assert art is not None
+        assert art.submission_id == sub_id
+        assert "925,000" in (art.raw_text_or_transcript or "")
+    finally:
+        db.close()
+
+    # 6. Download completed PDF for SignuDoc (flattened) AND editable AcroForm
+    signudoc_pdf = client.get(f"/api/esign/requests/{req_id}/completed.pdf?mode=signudoc", headers=headers)
+    assert signudoc_pdf.status_code == 200
+    assert signudoc_pdf.headers["content-type"] == "application/pdf"
+    signudoc_text = PdfReader(io.BytesIO(signudoc_pdf.content)).pages[0].extract_text() or ""
+    assert "925,000" in signudoc_text
+    assert "210,000" in signudoc_text
+
+    fillable_pdf = client.get(f"/api/esign/requests/{req_id}/completed.pdf?mode=fillable", headers=headers)
+    assert fillable_pdf.status_code == 200
+    fillable_reader = PdfReader(io.BytesIO(fillable_pdf.content))
+    acro_fields = fillable_reader.get_fields() or {}
+    assert str(acro_fields["Domestic_Revenue_Last"].get("/V", "")) == "925,000"
+    assert str(acro_fields["Manual_Payroll"].get("/V", "")) == "210,000"
+
+    # 7. Next renewal from the same Carrier Form Template auto-fills saved DB values
+    req_next = client.post(
+        f"/api/esign/submissions/{sub_id}/requests",
+        data={"template_id": str(tmpl_id)},
+        headers=headers,
+    )
+    assert req_next.status_code == 201
+    next_fields = {f["name"]: f for f in req_next.json()["fields"]}
+    assert next_fields["Domestic_Revenue_Last"]["value"] == "925,000"
+    assert next_fields["Manual_Payroll"]["value"] == "210,000"
+    assert next_fields["Domestic_Revenue_Last"]["source_hint"] == "Saved from prior application"
+
+    # 8. SignuDoc API push returns clean configuration error when env vars are unset
+    push_resp = client.post(f"/api/esign/requests/{req_id}/send-signudoc", headers=headers)
+    assert push_resp.status_code == 400
+    assert "SIGNUDOC_API_URL" in push_resp.json()["detail"]
+
+    # 9. Delete template from Carrier Form Library
+    del_resp = client.delete(f"/api/esign/templates/{tmpl_id}", headers=headers)
+    assert del_resp.status_code == 204
+    list_after = client.get("/api/esign/templates", headers=headers)
+    assert all(t["id"] != tmpl_id for t in list_after.json())
