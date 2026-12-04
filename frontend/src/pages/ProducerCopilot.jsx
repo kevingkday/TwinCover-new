@@ -287,6 +287,8 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
   const [copiedDealEmail, setCopiedDealEmail] = useState(false);
   const [copiedInboxEmail, setCopiedInboxEmail] = useState(false);
   const [expandedEmailArtifacts, setExpandedEmailArtifacts] = useState({});
+  const [expandedVaultText, setExpandedVaultText] = useState({});
+  const [vaultFilter, setVaultFilter] = useState('all'); // 'all' | 'email' | 'pdf' | 'media'
   const [newSubFromEmailId, setNewSubFromEmailId] = useState(null);
   const [newSubFromEmailForm, setNewSubFromEmailForm] = useState({
     client_name: '',
@@ -2490,252 +2492,333 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
 
                 {/* Right: Immutable E&O Raw Evidence Vault List */}
                 <div className="glass-panel" style={{ padding: '20px' }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      marginBottom: '14px',
-                      paddingBottom: '10px',
-                      borderBottom: '1px solid #E2E8F0',
-                    }}
-                  >
-                    <div>
-                      <h3 style={{ fontSize: '16px', fontWeight: 700, color: '#0F172A' }}>
-                        Immutable E&O Raw Evidence Vault ({selectedSub.evidence_artifacts?.length || 0})
-                      </h3>
-                      <p style={{ fontSize: '12px', color: '#64748B' }}>
-                        Original raw files are cryptographically hashed and never overwritten or deleted after AI extraction.
-                      </p>
-                    </div>
-                  </div>
+                  {(() => {
+                    const allArts = [...(selectedSub.evidence_artifacts || [])].sort((a, b) => (b.id || 0) - (a.id || 0));
+                    const isEmailArt = (a) => a.artifact_type === 'email_thread';
+                    const isPdfArt = (a) => ['pdf', 'document', 'spreadsheet', 'docx'].includes(a.artifact_type);
+                    const isMediaArt = (a) => !isEmailArt(a) && !isPdfArt(a);
+                    const filteredArts = allArts.filter((a) => {
+                      if (vaultFilter === 'email') return isEmailArt(a);
+                      if (vaultFilter === 'pdf') return isPdfArt(a);
+                      if (vaultFilter === 'media') return isMediaArt(a);
+                      return true;
+                    });
+                    const counts = {
+                      all: allArts.length,
+                      email: allArts.filter(isEmailArt).length,
+                      pdf: allArts.filter(isPdfArt).length,
+                      media: allArts.filter(isMediaArt).length,
+                    };
 
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                    {(selectedSub.evidence_artifacts || []).map((art) => {
-                      const meta = art.metadata_json || {};
-                      const raw = art.raw_text_or_transcript || {};
-                      const segments = raw.segments || raw.pages || [];
-                      return (
+                    return (
+                      <>
                         <div
-                          key={art.id}
                           style={{
-                            padding: '14px',
-                            borderRadius: '10px',
-                            background: '#F8FAFC',
-                            border: '1px solid #E2E8F0',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: '10px',
+                            marginBottom: '14px',
+                            paddingBottom: '10px',
+                            borderBottom: '1px solid #E2E8F0',
                           }}
                         >
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: '8px',
-                              marginBottom: '8px',
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                              {getArtifactIcon(art.artifact_type)}
-                              <span
-                                style={{
-                                  fontFamily: 'var(--font-mono)',
-                                  fontSize: '12px',
-                                  fontWeight: 700,
-                                  color: '#1D4ED8',
-                                  background: '#EFF6FF',
-                                  padding: '2px 7px',
-                                  borderRadius: '6px',
-                                }}
-                              >
-                                art_{art.id}
-                              </span>
-                              <span style={{ fontSize: '13.5px', fontWeight: 700, color: '#0F172A' }}>
-                                {meta.original_filename || `Artifact #${art.id}`}
-                              </span>
-                            </div>
-
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                              <span
-                                style={{
-                                  fontSize: '10.5px',
-                                  fontWeight: 600,
-                                  color: '#047857',
-                                  background: '#ECFDF5',
-                                  padding: '2px 8px',
-                                  borderRadius: '999px',
-                                  border: '1px solid #A7F3D0',
-                                }}
-                              >
-                                <Lock size={10} style={{ display: 'inline', marginRight: '3px' }} />
-                                Immutable
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  submissionsApi.downloadEvidenceArtifact(
-                                    art.id,
-                                    meta.original_filename || `artifact_${art.id}`
-                                  )
-                                }
-                                className="btn btn-secondary btn-sm"
-                                style={{ padding: '4px 8px', fontSize: '11.5px' }}
-                              >
-                                <Download size={12} />
-                              </button>
-                            </div>
+                          <div>
+                            <h3 style={{ fontSize: '16px', fontWeight: 700, color: '#0F172A', margin: 0 }}>
+                              Immutable E&amp;O Raw Evidence Vault ({allArts.length})
+                            </h3>
+                            <p style={{ fontSize: '12px', color: '#64748B', margin: '2px 0 0 0' }}>
+                              Newest first • Original files are hashed, archived, and indexed for client-isolated RAG.
+                            </p>
                           </div>
 
-                          {/* Inline Photo Thumbnail or Audio Voice Memo Player */}
-                          <VaultMediaPreview artifact={art} />
+                          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                            {[
+                              { id: 'all', label: `All (${counts.all})` },
+                              { id: 'email', label: `Emails (${counts.email})` },
+                              { id: 'pdf', label: `PDFs & Docs (${counts.pdf})` },
+                              { id: 'media', label: `Photos & Audio (${counts.media})` },
+                            ].map((pill) => (
+                              <button
+                                key={pill.id}
+                                type="button"
+                                onClick={() => setVaultFilter(pill.id)}
+                                className={`btn btn-sm ${vaultFilter === pill.id ? 'btn-primary' : 'btn-secondary'}`}
+                                style={{ fontSize: '11.5px', padding: '4px 10px' }}
+                              >
+                                {pill.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
 
-                          {/* Structured Email Thread Card for `email_thread` artifacts */}
-                          {art.artifact_type === 'email_thread' && (() => {
-                            const emailFrom = meta.from_name
-                              ? `${meta.from_name} <${meta.from_address || raw.from_address || ''}>`
-                              : (meta.from_address || raw.from_address || 'Unknown sender');
-                            const emailDate = meta.received_at || raw.received_at || art.captured_at;
-                            const emailSubject = meta.subject || raw.subject || meta.original_filename || '(No Subject)';
-                            const linkedAtts = meta.linked_attachments || raw.linked_attachments || [];
-                            const emailBody = raw.text || raw.raw_body || '';
-                            const isExpanded = Boolean(expandedEmailArtifacts[art.id]);
-
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          {filteredArts.length === 0 ? (
+                            <div style={{ padding: '20px', textAlign: 'center', fontSize: '12.5px', color: '#64748B', background: '#F8FAFC', borderRadius: '8px', border: '1px dashed #CBD5E1' }}>
+                              No artifacts in this category yet.
+                            </div>
+                          ) : filteredArts.map((art) => {
+                            const meta = art.metadata_json || {};
+                            const raw = art.raw_text_or_transcript || {};
+                            const segments = raw.segments || raw.pages || [];
+                            const isTextExpanded = Boolean(expandedVaultText[art.id]);
                             return (
                               <div
+                                key={art.id}
                                 style={{
-                                  marginTop: '8px',
-                                  padding: '10px 12px',
-                                  borderRadius: '8px',
-                                  background: '#FFFFFF',
-                                  border: '1px solid #DBEAFE',
+                                  padding: '12px 14px',
+                                  borderRadius: '10px',
+                                  background: '#F8FAFC',
+                                  border: '1px solid #E2E8F0',
                                 }}
                               >
-                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' }}>
-                                  <div style={{ fontSize: '12px', color: '#334155', lineHeight: 1.5 }}>
-                                    <div>
-                                      <strong style={{ color: '#0F172A' }}>From:</strong> {emailFrom}
-                                    </div>
-                                    <div>
-                                      <strong style={{ color: '#0F172A' }}>Subject:</strong> {emailSubject}
-                                    </div>
-                                  </div>
-                                  {emailDate && (
-                                    <span style={{ fontSize: '11px', color: '#64748B', whiteSpace: 'nowrap' }}>
-                                      {new Date(emailDate).toLocaleString()}
-                                    </span>
-                                  )}
-                                </div>
-
-                                {linkedAtts.length > 0 && (
-                                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '8px' }}>
-                                    {linkedAtts.map((la, idx) => (
-                                      <span
-                                        key={`${art.id}_att_${idx}`}
-                                        style={{
-                                          display: 'inline-flex',
-                                          alignItems: 'center',
-                                          gap: '4px',
-                                          fontSize: '11px',
-                                          fontWeight: 600,
-                                          color: '#1D4ED8',
-                                          background: '#EFF6FF',
-                                          border: '1px solid #BFDBFE',
-                                          padding: '2px 8px',
-                                          borderRadius: '999px',
-                                        }}
-                                      >
-                                        <Paperclip size={11} />
-                                        {la.filename}
-                                      </span>
-                                    ))}
-                                  </div>
-                                )}
-
-                                {emailBody && (
-                                  <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px solid #F1F5F9' }}>
-                                    <div
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: '8px',
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1 }}>
+                                    {getArtifactIcon(art.artifact_type)}
+                                    <span
                                       style={{
-                                        fontSize: '12px',
-                                        color: '#334155',
-                                        whiteSpace: 'pre-wrap',
-                                        lineHeight: 1.5,
-                                        maxHeight: isExpanded ? 'none' : '72px',
-                                        overflow: 'hidden',
+                                        fontFamily: 'var(--font-mono)',
+                                        fontSize: '11.5px',
+                                        fontWeight: 700,
+                                        color: '#1D4ED8',
+                                        background: '#EFF6FF',
+                                        padding: '2px 7px',
+                                        borderRadius: '6px',
+                                        flexShrink: 0,
                                       }}
                                     >
-                                      {emailBody}
-                                    </div>
-                                    {emailBody.length > 180 && (
+                                      art_{art.id}
+                                    </span>
+                                    <span
+                                      style={{
+                                        fontSize: '13px',
+                                        fontWeight: 700,
+                                        color: '#0F172A',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                      title={meta.original_filename || `Artifact #${art.id}`}
+                                    >
+                                      {meta.original_filename || `Artifact #${art.id}`}
+                                    </span>
+                                  </div>
+
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                                    {art.artifact_type !== 'email_thread' && segments.length > 0 && (
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          setExpandedEmailArtifacts((prev) => ({
+                                          setExpandedVaultText((prev) => ({
                                             ...prev,
                                             [art.id]: !prev[art.id],
                                           }))
                                         }
-                                        style={{
-                                          marginTop: '6px',
-                                          background: 'none',
-                                          border: 'none',
-                                          padding: 0,
-                                          color: '#2563EB',
-                                          fontSize: '11.5px',
-                                          fontWeight: 600,
-                                          cursor: 'pointer',
-                                        }}
+                                        className="btn btn-secondary btn-sm"
+                                        style={{ padding: '3px 8px', fontSize: '11px', color: '#1D4ED8', borderColor: '#BFDBFE' }}
                                       >
-                                        {isExpanded ? 'Collapse email body' : 'Expand full email body'}
+                                        {isTextExpanded
+                                          ? 'Hide Text'
+                                          : `RAG Text (${segments.length} ${segments.length === 1 ? 'section' : 'pages'})`}
                                       </button>
                                     )}
+                                    <span
+                                      style={{
+                                        fontSize: '10.5px',
+                                        fontWeight: 600,
+                                        color: '#047857',
+                                        background: '#ECFDF5',
+                                        padding: '2px 8px',
+                                        borderRadius: '999px',
+                                        border: '1px solid #A7F3D0',
+                                      }}
+                                    >
+                                      <Lock size={10} style={{ display: 'inline', marginRight: '3px' }} />
+                                      Immutable
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        submissionsApi.downloadEvidenceArtifact(
+                                          art.id,
+                                          meta.original_filename || `artifact_${art.id}`
+                                        )
+                                      }
+                                      className="btn btn-secondary btn-sm"
+                                      style={{ padding: '4px 8px', fontSize: '11.5px' }}
+                                      title="Download original file"
+                                    >
+                                      <Download size={12} />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {/* Inline Photo Thumbnail or Audio Voice Memo Player */}
+                                <VaultMediaPreview artifact={art} />
+
+                                {/* Structured Email Thread Card for `email_thread` artifacts */}
+                                {art.artifact_type === 'email_thread' && (() => {
+                                  const emailFrom = meta.from_name
+                                    ? `${meta.from_name} <${meta.from_address || raw.from_address || ''}>`
+                                    : (meta.from_address || raw.from_address || 'Unknown sender');
+                                  const emailDate = meta.received_at || raw.received_at || art.captured_at;
+                                  const emailSubject = meta.subject || raw.subject || meta.original_filename || '(No Subject)';
+                                  const linkedAtts = meta.linked_attachments || raw.linked_attachments || [];
+                                  const emailBody = raw.text || raw.raw_body || '';
+                                  const isExpanded = Boolean(expandedEmailArtifacts[art.id]);
+
+                                  return (
+                                    <div
+                                      style={{
+                                        marginTop: '8px',
+                                        padding: '10px 12px',
+                                        borderRadius: '8px',
+                                        background: '#FFFFFF',
+                                        border: '1px solid #DBEAFE',
+                                      }}
+                                    >
+                                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', flexWrap: 'wrap' }}>
+                                        <div style={{ fontSize: '12px', color: '#334155', lineHeight: 1.5 }}>
+                                          <div>
+                                            <strong style={{ color: '#0F172A' }}>From:</strong> {emailFrom}
+                                          </div>
+                                          <div>
+                                            <strong style={{ color: '#0F172A' }}>Subject:</strong> {emailSubject}
+                                          </div>
+                                        </div>
+                                        {emailDate && (
+                                          <span style={{ fontSize: '11px', color: '#64748B', whiteSpace: 'nowrap' }}>
+                                            {new Date(emailDate).toLocaleString()}
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      {linkedAtts.length > 0 && (
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '8px' }}>
+                                          {linkedAtts.map((la, idx) => (
+                                            <span
+                                              key={`${art.id}_att_${idx}`}
+                                              style={{
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: '4px',
+                                                fontSize: '11px',
+                                                fontWeight: 600,
+                                                color: '#1D4ED8',
+                                                background: '#EFF6FF',
+                                                border: '1px solid #BFDBFE',
+                                                padding: '2px 8px',
+                                                borderRadius: '999px',
+                                              }}
+                                            >
+                                              <Paperclip size={11} />
+                                              {la.filename}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
+
+                                      {emailBody && (
+                                        <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px solid #F1F5F9' }}>
+                                          <div
+                                            style={{
+                                              fontSize: '12px',
+                                              color: '#334155',
+                                              whiteSpace: 'pre-wrap',
+                                              lineHeight: 1.5,
+                                              maxHeight: isExpanded ? 'none' : '72px',
+                                              overflow: 'hidden',
+                                            }}
+                                          >
+                                            {emailBody}
+                                          </div>
+                                          {emailBody.length > 180 && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setExpandedEmailArtifacts((prev) => ({
+                                                  ...prev,
+                                                  [art.id]: !prev[art.id],
+                                                }))
+                                              }
+                                              style={{
+                                                marginTop: '6px',
+                                                background: 'none',
+                                                border: 'none',
+                                                padding: 0,
+                                                color: '#2563EB',
+                                                fontSize: '11.5px',
+                                                fontWeight: 600,
+                                                cursor: 'pointer',
+                                              }}
+                                            >
+                                              {isExpanded ? 'Collapse email body' : 'Expand full email body'}
+                                            </button>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+
+                                {/* Collapsible Scrollable RAG Text / Extracted Segments (collapsed by default) */}
+                                {art.artifact_type !== 'email_thread' && segments.length > 0 && isTextExpanded && (
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: '6px',
+                                      marginTop: '10px',
+                                      paddingTop: '10px',
+                                      borderTop: '1px solid #E2E8F0',
+                                      maxHeight: '340px',
+                                      overflowY: 'auto',
+                                      paddingRight: '4px',
+                                    }}
+                                  >
+                                    {segments.map((seg, sIdx) => (
+                                      <div
+                                        key={sIdx}
+                                        style={{
+                                          fontSize: '11.5px',
+                                          color: '#334155',
+                                          lineHeight: 1.5,
+                                          background: '#FFFFFF',
+                                          padding: '6px 10px',
+                                          borderRadius: '6px',
+                                          border: '1px solid #E2E8F0',
+                                        }}
+                                      >
+                                        <strong
+                                          style={{
+                                            fontFamily: 'var(--font-mono)',
+                                            color: '#1D4ED8',
+                                            marginRight: '8px',
+                                          }}
+                                        >
+                                          [{seg.reference || `Page ${sIdx + 1}`}]
+                                        </strong>
+                                        <span>{seg.text}</span>
+                                      </div>
+                                    ))}
                                   </div>
                                 )}
                               </div>
                             );
-                          })()}
-
-                          {/* Timestamped Segments / Vision Observations */}
-                          {art.artifact_type !== 'email_thread' && segments.length > 0 && (
-                            <div
-                              style={{
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: '6px',
-                                marginTop: '8px',
-                                paddingTop: '8px',
-                                borderTop: '1px solid #E2E8F0',
-                              }}
-                            >
-                              {segments.map((seg, sIdx) => (
-                                <div
-                                  key={sIdx}
-                                  style={{
-                                    fontSize: '12px',
-                                    color: '#334155',
-                                    lineHeight: 1.5,
-                                    background: '#FFFFFF',
-                                    padding: '6px 10px',
-                                    borderRadius: '6px',
-                                    border: '1px solid #E2E8F0',
-                                  }}
-                                >
-                                  <strong
-                                    style={{
-                                      fontFamily: 'var(--font-mono)',
-                                      color: '#1D4ED8',
-                                      marginRight: '8px',
-                                    }}
-                                  >
-                                    [{seg.reference || `Seg ${sIdx + 1}`}]
-                                  </strong>
-                                  <span>{seg.text}</span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
+                          })}
                         </div>
-                      );
-                    })}
-                  </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             )}
