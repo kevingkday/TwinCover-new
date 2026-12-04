@@ -508,7 +508,10 @@ def get_broker_blank_pdf(
     return FileResponse(
         path=req.blank_pdf_path,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"'},
+        headers={
+            "Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"',
+            "Cache-Control": "no-store, max-age=0",
+        },
     )
 
 
@@ -920,7 +923,10 @@ def get_public_blank_pdf(token: str, db: Session = Depends(get_db)):
     return FileResponse(
         path=req.blank_pdf_path,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"'},
+        headers={
+            "Content-Disposition": f'inline; filename="{req.blank_pdf_filename}"',
+            "Cache-Control": "no-store, max-age=0",
+        },
     )
 
 

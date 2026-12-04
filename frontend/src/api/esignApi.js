@@ -137,7 +137,10 @@ export const esignApi = {
   },
 
   async fetchPublicBlankPdfArrayBuffer(token) {
-    const resp = await fetch(`${API_BASE_URL}/esign/public/${encodeURIComponent(token)}/blank.pdf`);
+    const resp = await fetch(
+      `${API_BASE_URL}/esign/public/${encodeURIComponent(token)}/blank.pdf?_t=${Date.now()}`,
+      { cache: 'no-store' }
+    );
     if (!resp.ok) {
       throw new Error('Failed to load official carrier PDF.');
     }
