@@ -392,9 +392,11 @@ function InteractivePdfFormEditorInner({
 }) {
   const [pdfDoc, setPdfDoc] = useState(null);
   const [numPages, setNumPages] = useState(0);
-  const [scale, setScale] = useState(() => (typeof window !== 'undefined' && window.innerWidth < 760 ? 0.92 : 1.35));
+  const [scale, setScale] = useState(1.0);
+  const [fitScale, setFitScale] = useState(1.0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const containerRef = useRef(null);
 
   useEffect(() => {
     let active = true;
@@ -414,6 +416,20 @@ function InteractivePdfFormEditorInner({
           loadedDoc.destroy();
           return;
         }
+        // Compute auto-fit scale from Page 1's actual width (portrait or landscape) so it never scrolls left/right
+        const firstPage = await loadedDoc.getPage(1);
+        if (!active) {
+          loadedDoc.destroy();
+          return;
+        }
+        const baseWidth = firstPage.getViewport({ scale: 1 }).width || 612;
+        const availW = Math.max(
+          320,
+          (containerRef.current?.clientWidth || Math.min(window.innerWidth - 64, 1080)) - 36
+        );
+        const computedFit = Number(Math.min(1.35, Math.max(0.55, availW / baseWidth)).toFixed(2));
+        setFitScale(computedFit);
+        setScale(computedFit);
         setPdfDoc(loadedDoc);
         setNumPages(loadedDoc.numPages);
       } catch (err) {
@@ -437,7 +453,10 @@ function InteractivePdfFormEditorInner({
 
   if (loading) {
     return (
-      <div style={{ padding: '48px 20px', textAlign: 'center', color: '#475569', background: '#F1F5F9', borderRadius: '10px', border: '1px solid #E2E8F0' }}>
+      <div
+        ref={containerRef}
+        style={{ padding: '48px 20px', textAlign: 'center', color: '#475569', background: '#F1F5F9', borderRadius: '10px', border: '1px solid #E2E8F0' }}
+      >
         <RefreshCw size={24} className="animate-spin" color="#2563EB" />
         <div style={{ marginTop: '10px', fontSize: '13.5px', fontWeight: 600 }}>
           Loading interactive carrier PDF...
@@ -456,7 +475,7 @@ function InteractivePdfFormEditorInner({
   }
 
   return (
-    <div style={{ background: '#F1F5F9', border: '1px solid #CBD5E1', borderRadius: '12px', overflow: 'hidden' }}>
+    <div ref={containerRef} style={{ background: '#F1F5F9', border: '1px solid #CBD5E1', borderRadius: '12px', overflow: 'hidden' }}>
       {/* Interactive PDF Toolbar */}
       <div
         style={{
@@ -505,10 +524,10 @@ function InteractivePdfFormEditorInner({
           </button>
           <button
             type="button"
-            onClick={() => setScale(1.35)}
+            onClick={() => setScale(fitScale)}
             className="btn btn-ghost btn-sm"
             style={{ padding: '4px 8px' }}
-            title="Reset Zoom"
+            title="Fit to Width"
           >
             <RotateCcw size={13} />
           </button>

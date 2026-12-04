@@ -15,6 +15,24 @@ import {
 import { esignApi } from '../api/esignApi';
 import InteractivePdfFormEditor from '../components/InteractivePdfFormEditor';
 
+function findSignedDateFieldName(fields) {
+  for (const f of fields || []) {
+    if (f.field_type === 'signature') continue;
+    const nameLow = (f.name || '').trim().toLowerCase();
+    const labelLow = (f.label || '').trim().toLowerCase();
+    if (
+      nameLow === 'date' ||
+      labelLow === 'date' ||
+      labelLow.includes('date signed') ||
+      labelLow.includes('signed date') ||
+      (f.field_type === 'date' && !labelLow.includes('effective') && !labelLow.includes('renewal'))
+    ) {
+      return f.name;
+    }
+  }
+  return null;
+}
+
 function findFieldNameByKeywords(fields, keywords) {
   for (const f of fields || []) {
     if (f.field_type === 'signature') continue;
@@ -71,8 +89,8 @@ export default function ClientSignPage({ token }) {
         for (const f of res.fields || []) {
           initVals[f.name] = f.value ?? (f.field_type === 'checkbox' ? false : '');
         }
-        // Pre-fill Date box directly on the PDF if blank
-        const dateField = findFieldNameByKeywords(res.fields, ['date']);
+        // Pre-fill Date Signed box directly on the PDF if blank (never overwrite Effective Date)
+        const dateField = findSignedDateFieldName(res.fields);
         if (dateField && !initVals[dateField]) {
           initVals[dateField] = todayStr;
         }
@@ -112,11 +130,13 @@ export default function ClientSignPage({ token }) {
     const fieldObj = (data?.fields || []).find((f) => f.name === fieldName);
     if (!fieldObj) return;
     const low = `${fieldObj.name || ''} ${fieldObj.label || ''}`.toLowerCase();
+    const nameLow = (fieldObj.name || '').trim().toLowerCase();
+    const labelLow = (fieldObj.label || '').trim().toLowerCase();
     if (low.includes('print name') || low.includes('printed name')) {
       setSignerName(String(val || ''));
     } else if (low.includes('position') || low.includes('title')) {
       setSignerPosition(String(val || ''));
-    } else if (low === 'date' || low.endsWith(' date') || low.startsWith('date')) {
+    } else if (nameLow === 'date' || labelLow === 'date' || labelLow.includes('date signed')) {
       setSignedDate(String(val || ''));
     }
   };
@@ -135,7 +155,7 @@ export default function ClientSignPage({ token }) {
 
   const handleSignedDateChange = (val) => {
     setSignedDate(val);
-    const fn = findFieldNameByKeywords(data?.fields, ['date']);
+    const fn = findSignedDateFieldName(data?.fields);
     if (fn) setValues((prev) => ({ ...prev, [fn]: val }));
   };
 
@@ -295,7 +315,7 @@ export default function ClientSignPage({ token }) {
           padding: '16px 24px',
         }}
       >
-        <div style={{ maxWidth: '1020px', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
+        <div style={{ maxWidth: '1160px', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#2563EB', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#FFFFFF' }}>
               <Shield size={19} />
@@ -329,7 +349,7 @@ export default function ClientSignPage({ token }) {
         </div>
       </header>
 
-      <div style={{ maxWidth: '1020px', margin: '0 auto', padding: '24px 20px' }}>
+      <div style={{ maxWidth: '1160px', margin: '0 auto', padding: '24px 20px' }}>
         {/* Document Title Card */}
         <div style={{ background: '#FFFFFF', border: '1px solid #E2E8F0', borderRadius: '14px', padding: '20px 24px', marginBottom: '18px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' }}>
