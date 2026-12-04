@@ -249,9 +249,9 @@ async function deliverToSovereignApi(env, payload) {
     signal: AbortSignal.timeout(LIVE_WEBHOOK_TIMEOUT_MS),
   });
 
-  if (resp.status >= 500) {
+  if (!resp.ok) {
     const bodySnippet = await resp.text().catch(() => '');
-    throw new Error(`Sovereign API 5xx (${resp.status}): ${bodySnippet.slice(0, 200)}`);
+    throw new Error(`Sovereign API ${resp.status}: ${bodySnippet.slice(0, 200)}`);
   }
   return resp;
 }
