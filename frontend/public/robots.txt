@@ -1,0 +1,13 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /sign/
+Disallow: /login
+Disallow: /register
+Disallow: /copilot
+Disallow: /clients
+Disallow: /templates
+Disallow: /admin
+Disallow: /profile
+
+Sitemap: https://twincover.com/sitemap.xml

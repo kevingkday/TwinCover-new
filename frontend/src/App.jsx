@@ -17,6 +17,52 @@ import ClientSignPage from './pages/ClientSignPage';
 import { authApi } from './api/authApi';
 
 const DEFAULT_TITLE = 'TwinCover — Commercial Policy Verification & Producer Copilot';
+const DEFAULT_DESCRIPTION =
+  'AI-accelerated policy schedule extraction, field verification, client-isolated RAG, and formal letter generation for commercial insurance brokers.';
+const ORIGIN = 'https://twincover.com';
+
+const PAGE_META = {
+  home: {
+    title: DEFAULT_TITLE,
+    description: DEFAULT_DESCRIPTION,
+    canonical: `${ORIGIN}/`,
+    robots: 'index, follow',
+  },
+  privacy: {
+    title: 'Privacy Policy — TwinCover',
+    description:
+      'Learn how TwinCover collects, uses, stores, and protects commercial insurance brokerage and user identity data.',
+    canonical: `${ORIGIN}/privacy`,
+    robots: 'index, follow',
+  },
+  terms: {
+    title: 'Terms of Service — TwinCover',
+    description:
+      'Terms of Service governing access to and use of the TwinCover commercial insurance verification and producer copilot platform.',
+    canonical: `${ORIGIN}/terms`,
+    robots: 'index, follow',
+  },
+};
+
+function setMetaTag(selector, attrName, attrValue, content) {
+  let el = document.head.querySelector(selector);
+  if (!el) {
+    el = document.createElement('meta');
+    el.setAttribute(attrName, attrValue);
+    document.head.appendChild(el);
+  }
+  el.setAttribute('content', content);
+}
+
+function setCanonicalLink(href) {
+  let el = document.head.querySelector('link[rel="canonical"]');
+  if (!el) {
+    el = document.createElement('link');
+    el.setAttribute('rel', 'canonical');
+    document.head.appendChild(el);
+  }
+  el.setAttribute('href', href);
+}
 
 function getSignTokenFromPathname(pathname) {
   const m = (pathname || '').match(/^\/sign\/([^/]+)\/?$/);
@@ -59,13 +105,19 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (activePage === 'privacy') {
-      document.title = 'Privacy Policy — TwinCover';
-    } else if (activePage === 'terms') {
-      document.title = 'Terms of Service — TwinCover';
-    } else {
-      document.title = DEFAULT_TITLE;
-    }
+    const meta = PAGE_META[activePage] || {
+      title: DEFAULT_TITLE,
+      description: DEFAULT_DESCRIPTION,
+      canonical: `${ORIGIN}/`,
+      robots: 'noindex, nofollow',
+    };
+    document.title = meta.title;
+    setMetaTag('meta[name="description"]', 'name', 'description', meta.description);
+    setMetaTag('meta[name="robots"]', 'name', 'robots', meta.robots);
+    setMetaTag('meta[property="og:url"]', 'property', 'og:url', meta.canonical);
+    setMetaTag('meta[property="og:title"]', 'property', 'og:title', meta.title);
+    setMetaTag('meta[property="og:description"]', 'property', 'og:description', meta.description);
+    setCanonicalLink(meta.canonical);
   }, [activePage]);
 
   useEffect(() => {
