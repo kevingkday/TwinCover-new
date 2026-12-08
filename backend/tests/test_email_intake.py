@@ -105,7 +105,7 @@ def _register_broker_and_deal(client: TestClient, suffix: str):
     )
     assert sub_resp.status_code == 201
     sub = sub_resp.json()
-    assert sub["deal_intake_email"] == f"{user['intake_alias']}+deal-{sub['id']}@twincover.com"
+    assert sub["deal_intake_email"] == f"{user['intake_alias']}+f{sub['id']}@twincover.com"
 
     return user, headers, client_obj, sub
 

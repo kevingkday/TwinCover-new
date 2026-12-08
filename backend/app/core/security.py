@@ -56,7 +56,7 @@ def format_intake_email(intake_alias: Optional[str]) -> Optional[str]:
 def format_deal_intake_email(intake_alias: Optional[str], submission_id: int) -> Optional[str]:
     if not intake_alias:
         return None
-    return f"{intake_alias}+deal-{submission_id}@{settings.INTAKE_EMAIL_DOMAIN}"
+    return f"{intake_alias}+f{submission_id}@{settings.INTAKE_EMAIL_DOMAIN}"
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:

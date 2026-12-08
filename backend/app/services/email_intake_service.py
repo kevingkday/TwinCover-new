@@ -373,7 +373,7 @@ class EmailIntakeService:
                 return (
                     direct_sub,
                     "auto_matched",
-                    f"Matched via explicit +deal-{direct_sub.id} tag",
+                    f"Matched via file reference (+f{direct_sub.id})",
                     1.0,
                     [],
                 )

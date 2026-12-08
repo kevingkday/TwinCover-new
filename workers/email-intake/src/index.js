@@ -83,7 +83,7 @@ function parseRecipientAddress(toAddress) {
   if (plusIdx !== -1) {
     intakeAlias = localPart.slice(0, plusIdx);
     const tag = localPart.slice(plusIdx + 1);
-    const dealMatch = tag.match(/^deal-(\d+)$/i);
+    const dealMatch = tag.match(/^(?:f|file-|ref-|sub|deal-)(\d+)$/i);
     if (dealMatch) {
       dealSubmissionId = parseInt(dealMatch[1], 10);
     }
