@@ -730,10 +730,78 @@ class EmailIntakeService:
 
         sub_title = None
         client_name = None
+        uw_updates: List[Dict[str, Any]] = []
         if email_row.submission_id:
             sub = db.query(Submission).filter(Submission.id == email_row.submission_id).first()
             if sub:
                 sub_title = sub.title
+                # Find all EvidenceArtifact keys (email body + attachments) linked to this inbound email
+                linked_art_keys = set()
+                for a in att_list:
+                    if a.get("artifact_id"):
+                        linked_art_keys.add(f"art_{a['artifact_id']}")
+                sub_arts = (
+                    db.query(EvidenceArtifact)
+                    .filter(EvidenceArtifact.submission_id == sub.id)
+                    .all()
+                )
+                for art in sub_arts:
+                    try:
+                        ameta = json.loads(art.metadata_json or "{}")
+                        if ameta.get("inbound_email_id") == email_row.id:
+                            linked_art_keys.add(f"art_{art.id}")
+                    except Exception:
+                        pass
+
+                if linked_art_keys:
+                    # 1. Inspect Source-Cited Risk Profile fields citing any artifact from this email
+                    try:
+                        profile = json.loads(sub.extracted_risk_profile_json or "{}")
+                        if isinstance(profile, dict):
+                            for fkey, fdata in profile.items():
+                                if not isinstance(fdata, dict):
+                                    continue
+                                cites = fdata.get("citations") or []
+                                matched_cite = None
+                                for c_item in cites:
+                                    cid = str(c_item.get("artifact_id") or "").strip()
+                                    if cid in linked_art_keys:
+                                        matched_cite = c_item
+                                        break
+                                if matched_cite:
+                                    val_str = str(fdata.get("value") or "").strip()
+                                    if val_str and val_str.lower() not in {"not explicitly stated", "not stated", "unknown", "n/a"}:
+                                        uw_updates.append({
+                                            "category": "risk_profile",
+                                            "field_key": fkey,
+                                            "field_label": fkey.replace("_", " ").title(),
+                                            "value": val_str[:220],
+                                            "artifact_key": matched_cite.get("artifact_id"),
+                                            "excerpt": (matched_cite.get("excerpt") or "")[:180] or None,
+                                        })
+                    except Exception:
+                        pass
+
+                    # 2. Inspect Missing Info Checklist items resolved by this email
+                    try:
+                        checklist = json.loads(sub.missing_info_checklist_json or "[]")
+                        if isinstance(checklist, list):
+                            for item in checklist:
+                                if not isinstance(item, dict) or not item.get("resolved"):
+                                    continue
+                                ev_sum = str(item.get("evidence_summary") or "")
+                                matched_key = next((k for k in linked_art_keys if k in ev_sum), None)
+                                if matched_key:
+                                    uw_updates.append({
+                                        "category": "checklist",
+                                        "field_key": str(item.get("id") or "checklist"),
+                                        "field_label": f"Checklist Resolved: {item.get('item') or 'Item'}",
+                                        "value": ev_sum[:220] or "Verified from email",
+                                        "artifact_key": matched_key,
+                                        "excerpt": None,
+                                    })
+                    except Exception:
+                        pass
         if email_row.client_id:
             c = db.query(Client).filter(Client.id == email_row.client_id).first()
             if c:
@@ -779,6 +847,7 @@ class EmailIntakeService:
             "match_confidence": email_row.match_confidence,
             "suggested_submission_ids": [s["submission_id"] for s in suggestions],
             "suggested_submissions": suggestions,
+            "uw_updates": uw_updates,
             "inferred_client_name": inferred_company,
             "inferred_contact_email": inferred_email,
             "inferred_contact_name": inferred_contact,

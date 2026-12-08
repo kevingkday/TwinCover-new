@@ -587,6 +587,15 @@ class SuggestedSubmissionItem(BaseModel):
     reason: str
 
 
+class InboundEmailUwUpdateItem(BaseModel):
+    category: str = "risk_profile"  # "risk_profile" | "checklist"
+    field_key: str
+    field_label: str
+    value: str
+    artifact_key: Optional[str] = None
+    excerpt: Optional[str] = None
+
+
 class InboundEmailResponse(BaseModel):
     id: int
     user_id: int
@@ -611,6 +620,7 @@ class InboundEmailResponse(BaseModel):
     match_confidence: Optional[float] = None
     suggested_submission_ids: List[int] = []
     suggested_submissions: List[SuggestedSubmissionItem] = []
+    uw_updates: List[InboundEmailUwUpdateItem] = []
     inferred_client_name: Optional[str] = None
     inferred_contact_email: Optional[str] = None
     inferred_contact_name: Optional[str] = None

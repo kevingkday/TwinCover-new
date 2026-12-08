@@ -288,6 +288,7 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
   const [copiedInboxEmail, setCopiedInboxEmail] = useState(false);
   const [expandedEmailArtifacts, setExpandedEmailArtifacts] = useState({});
   const [expandedVaultText, setExpandedVaultText] = useState({});
+  const [expandedEmailUwUpdates, setExpandedEmailUwUpdates] = useState({});
   const [vaultFilter, setVaultFilter] = useState('all'); // 'all' | 'email' | 'pdf' | 'media'
   const [newSubFromEmailId, setNewSubFromEmailId] = useState(null);
   const [newSubFromEmailForm, setNewSubFromEmailForm] = useState({
@@ -4220,82 +4221,202 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                   </p>
                 </div>
               ) : (
-                (intakeInbox.auto_filed || []).map((em) => (
-                  <div
-                    key={em.id}
-                    style={{
-                      padding: '14px 16px',
-                      borderRadius: '12px',
-                      background: '#FFFFFF',
-                      border: '1px solid #E2E8F0',
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
-                      <div>
-                        <div style={{ fontSize: '13.5px', fontWeight: 700, color: '#0F172A' }}>
-                          {em.subject || '(No Subject)'}
-                        </div>
-                        <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>
-                          {em.from_name ? `${em.from_name} <${em.from_address}>` : em.from_address}
-                        </div>
-                      </div>
-                      <span
-                        style={{
-                          fontSize: '10.5px',
-                          fontWeight: 700,
-                          padding: '2px 8px',
-                          borderRadius: '999px',
-                          background: '#ECFDF5',
-                          color: '#047857',
-                          border: '1px solid #A7F3D0',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {em.match_status === 'auto_matched' ? 'Auto-Matched' : 'Assigned'}
-                      </span>
-                    </div>
+                (intakeInbox.auto_filed || []).map((em) => {
+                  const uwUpdates = em.uw_updates || [];
+                  const isUwOpen = Boolean(expandedEmailUwUpdates[em.id]);
+                  const dateVal = em.received_at || em.created_at;
+                  const formattedDate = dateVal
+                    ? new Date(dateVal).toLocaleString(undefined, {
+                        month: 'short',
+                        day: 'numeric',
+                        year: 'numeric',
+                        hour: 'numeric',
+                        minute: '2-digit',
+                      })
+                    : '';
 
-                    {em.match_reason && (
-                      <div style={{ fontSize: '11.5px', color: '#64748B', marginTop: '6px' }}>
-                        {em.match_reason}
-                      </div>
-                    )}
-
+                  return (
                     <div
+                      key={em.id}
                       style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '8px',
-                        marginTop: '10px',
-                        paddingTop: '8px',
-                        borderTop: '1px solid #F1F5F9',
-                        flexWrap: 'wrap',
+                        padding: '14px 16px',
+                        borderRadius: '12px',
+                        background: '#FFFFFF',
+                        border: '1px solid #E2E8F0',
                       }}
                     >
-                      <div style={{ fontSize: '12px', color: '#334155', fontWeight: 600 }}>
-                        {em.client_name ? `${em.client_name} • ` : ''}{em.submission_title || `Submission #${em.submission_id}`}
-                        {em.attachment_count > 0 && (
-                          <span style={{ marginLeft: '8px', color: '#2563EB', fontWeight: 600 }}>
-                            ({em.attachment_count} attachment{em.attachment_count === 1 ? '' : 's'})
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontSize: '13.5px', fontWeight: 700, color: '#0F172A' }}>
+                            {em.subject || '(No Subject)'}
+                          </div>
+                          <div style={{ fontSize: '12px', color: '#475569', marginTop: '2px' }}>
+                            {em.from_name ? `${em.from_name} <${em.from_address}>` : em.from_address}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px', flexShrink: 0 }}>
+                          <span
+                            style={{
+                              fontSize: '10.5px',
+                              fontWeight: 700,
+                              padding: '2px 8px',
+                              borderRadius: '999px',
+                              background: '#ECFDF5',
+                              color: '#047857',
+                              border: '1px solid #A7F3D0',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {em.match_status === 'auto_matched' ? 'Auto-Matched' : 'Assigned'}
+                          </span>
+                          {formattedDate && (
+                            <span style={{ fontSize: '11px', color: '#64748B', whiteSpace: 'nowrap' }}>
+                              {formattedDate}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {em.match_reason && (
+                        <div style={{ fontSize: '11.5px', color: '#64748B', marginTop: '6px' }}>
+                          {em.match_reason}
+                        </div>
+                      )}
+
+                      {/* Underwriting Info Populated from This Email */}
+                      <div style={{ marginTop: '8px' }}>
+                        {uwUpdates.length > 0 ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedEmailUwUpdates((prev) => ({
+                                  ...prev,
+                                  [em.id]: !prev[em.id],
+                                }))
+                              }
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                fontSize: '11.5px',
+                                fontWeight: 700,
+                                color: '#1D4ED8',
+                                background: '#EFF6FF',
+                                border: '1px solid #BFDBFE',
+                                borderRadius: '8px',
+                                padding: '4px 10px',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <Sparkles size={12} />
+                              <span>
+                                {isUwOpen
+                                  ? `Hide UW Updates (${uwUpdates.length})`
+                                  : `UW Info Populated (${uwUpdates.length} field${uwUpdates.length === 1 ? '' : 's'})`}
+                              </span>
+                            </button>
+
+                            {isUwOpen && (
+                              <div
+                                style={{
+                                  marginTop: '8px',
+                                  padding: '10px 12px',
+                                  borderRadius: '8px',
+                                  background: '#F8FAFC',
+                                  border: '1px solid #DBEAFE',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '7px',
+                                }}
+                              >
+                                {uwUpdates.map((u, idx) => (
+                                  <div
+                                    key={`${em.id}_uw_${idx}`}
+                                    style={{
+                                      fontSize: '11.5px',
+                                      lineHeight: 1.45,
+                                      paddingBottom: idx < uwUpdates.length - 1 ? '6px' : 0,
+                                      borderBottom: idx < uwUpdates.length - 1 ? '1px solid #E2E8F0' : 'none',
+                                    }}
+                                  >
+                                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                                      <strong style={{ color: '#0F172A' }}>{u.field_label}</strong>
+                                      {u.artifact_key && (
+                                        <span
+                                          style={{
+                                            fontFamily: 'var(--font-mono)',
+                                            fontSize: '10px',
+                                            color: '#1D4ED8',
+                                            background: '#EFF6FF',
+                                            padding: '1px 5px',
+                                            borderRadius: '4px',
+                                          }}
+                                        >
+                                          {u.artifact_key}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div style={{ color: '#334155', marginTop: '2px' }}>{u.value}</div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              fontSize: '11px',
+                              color: '#64748B',
+                              background: '#F8FAFC',
+                              border: '1px solid #E2E8F0',
+                              borderRadius: '999px',
+                              padding: '2px 8px',
+                            }}
+                          >
+                            Archived in Vault • No UW fields overwritten
                           </span>
                         )}
                       </div>
 
-                      {em.submission_id && (
-                        <button
-                          type="button"
-                          onClick={() => handleJumpToEmailDeal(em.submission_id)}
-                          className="btn btn-secondary btn-sm"
-                          style={{ fontSize: '11.5px', padding: '4px 10px', color: '#2563EB', borderColor: '#BFDBFE' }}
-                        >
-                          <span>Open Evidence Vault</span>
-                          <ExternalLink size={12} />
-                        </button>
-                      )}
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                          marginTop: '10px',
+                          paddingTop: '8px',
+                          borderTop: '1px solid #F1F5F9',
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ fontSize: '12px', color: '#334155', fontWeight: 600 }}>
+                          {em.client_name ? `${em.client_name} • ` : ''}{em.submission_title || `Submission #${em.submission_id}`}
+                          {em.attachment_count > 0 && (
+                            <span style={{ marginLeft: '8px', color: '#2563EB', fontWeight: 600 }}>
+                              ({em.attachment_count} attachment{em.attachment_count === 1 ? '' : 's'})
+                            </span>
+                          )}
+                        </div>
+
+                        {em.submission_id && (
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToEmailDeal(em.submission_id)}
+                            className="btn btn-secondary btn-sm"
+                            style={{ fontSize: '11.5px', padding: '4px 10px', color: '#2563EB', borderColor: '#BFDBFE' }}
+                          >
+                            <span>Open Evidence Vault</span>
+                            <ExternalLink size={12} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
