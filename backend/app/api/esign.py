@@ -20,6 +20,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import FileResponse, Response
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
@@ -98,10 +99,14 @@ def _serialize_template(tmpl: CarrierFormTemplate) -> Dict[str, Any]:
     return {
         "id": tmpl.id,
         "user_id": tmpl.user_id,
+        "carrier_id": tmpl.carrier_id,
+        "product_id": tmpl.product_id,
         "name": tmpl.name,
         "carrier_name": tmpl.carrier_name,
         "specialty_line": tmpl.specialty_line,
         "filename": tmpl.filename,
+        "source_url": tmpl.source_url,
+        "is_shared": bool(tmpl.is_shared),
         "field_count": len(fields),
         "is_acroform": any(f.get("rect") is not None for f in fields),
         "created_at": tmpl.created_at,
@@ -115,16 +120,39 @@ def _serialize_template(tmpl: CarrierFormTemplate) -> Dict[str, Any]:
 
 @router.get("/templates", response_model=List[CarrierFormTemplateResponse])
 def list_carrier_form_templates(
+    carrier_id: Optional[int] = None,
+    product_id: Optional[int] = None,
+    carrier_name: Optional[str] = None,
+    specialty_line: Optional[str] = None,
+    q: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """List reusable fillable carrier PDF forms saved by this broker."""
-    rows = (
-        db.query(CarrierFormTemplate)
-        .filter(CarrierFormTemplate.user_id == current_user.id)
-        .order_by(CarrierFormTemplate.updated_at.desc())
-        .all()
+    """List reusable fillable carrier PDF forms saved by this broker or shared across the node."""
+    query = db.query(CarrierFormTemplate).filter(
+        or_(
+            CarrierFormTemplate.user_id == current_user.id,
+            CarrierFormTemplate.is_shared == True,
+        )
     )
+    if carrier_id is not None:
+        query = query.filter(CarrierFormTemplate.carrier_id == carrier_id)
+    if product_id is not None:
+        query = query.filter(CarrierFormTemplate.product_id == product_id)
+    if carrier_name:
+        query = query.filter(CarrierFormTemplate.carrier_name.ilike(f"%{carrier_name.strip()}%"))
+    if specialty_line:
+        query = query.filter(CarrierFormTemplate.specialty_line == specialty_line.strip())
+    if q:
+        term = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                CarrierFormTemplate.name.ilike(term),
+                CarrierFormTemplate.carrier_name.ilike(term),
+                CarrierFormTemplate.filename.ilike(term),
+            )
+        )
+    rows = query.order_by(CarrierFormTemplate.carrier_name.asc(), CarrierFormTemplate.name.asc()).all()
     return [_serialize_template(r) for r in rows]
 
 
@@ -258,7 +286,13 @@ async def create_signature_request(
     if template_id is not None:
         tmpl = (
             db.query(CarrierFormTemplate)
-            .filter(CarrierFormTemplate.id == template_id, CarrierFormTemplate.user_id == current_user.id)
+            .filter(
+                CarrierFormTemplate.id == template_id,
+                or_(
+                    CarrierFormTemplate.user_id == current_user.id,
+                    CarrierFormTemplate.is_shared == True,
+                ),
+            )
             .first()
         )
         if not tmpl or not os.path.exists(tmpl.file_path):

@@ -45,6 +45,18 @@ import { offlineCaptureQueue } from '../utils/offlineCaptureQueue';
 import GuidedWalkthrough from '../components/GuidedWalkthrough';
 import RenewalSignPanel from '../components/RenewalSignPanel';
 
+function parseServerDate(val) {
+  if (!val) return null;
+  if (val instanceof Date) return val;
+  const s = String(val).trim();
+  if (!s) return null;
+  // SQLite/naive ISO timestamps without 'Z' or '±HH:MM' represent UTC; append 'Z' so the browser converts to local time.
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
+  const normalized = hasTz ? s : `${s.replace(' ', 'T')}Z`;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? new Date(s) : d;
+}
+
 const DEFAULT_CHECKLIST_SUB_ITEMS = {
   chk_gen_1: [
     { id: 'chk_gen_1_const', label: 'Construction Class / Frame (Brick, Concrete, Steel, Wood)', captured: false, prompt: 'Confirm wall & frame construction type' },
@@ -2698,7 +2710,7 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                                         </div>
                                         {emailDate && (
                                           <span style={{ fontSize: '11px', color: '#64748B', whiteSpace: 'nowrap' }}>
-                                            {new Date(emailDate).toLocaleString()}
+                                            {parseServerDate(emailDate)?.toLocaleString()}
                                           </span>
                                         )}
                                       </div>
@@ -3975,7 +3987,7 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                             </div>
                           </div>
                           <span style={{ fontSize: '11px', color: '#64748B', whiteSpace: 'nowrap' }}>
-                            {em.received_at ? new Date(em.received_at).toLocaleString() : ''}
+                            {em.received_at ? parseServerDate(em.received_at)?.toLocaleString() : ''}
                           </span>
                         </div>
 
@@ -4226,7 +4238,7 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                   const isUwOpen = Boolean(expandedEmailUwUpdates[em.id]);
                   const dateVal = em.received_at || em.created_at;
                   const formattedDate = dateVal
-                    ? new Date(dateVal).toLocaleString(undefined, {
+                    ? parseServerDate(dateVal)?.toLocaleString(undefined, {
                         month: 'short',
                         day: 'numeric',
                         year: 'numeric',

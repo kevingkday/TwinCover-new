@@ -10,6 +10,7 @@ import {
   Zap,
   LogIn,
   Sparkles,
+  Building2,
 } from 'lucide-react';
 import { authApi } from '../api/authApi';
 import { systemApi } from '../api/systemApi';
@@ -133,6 +134,15 @@ export default function Navbar({
           >
             <Users size={14} />
             <span>Clients & Policies</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActivePage(isAuthenticated ? 'markets' : 'login')}
+            style={navItemStyle(activePage === 'markets')}
+          >
+            <Building2 size={14} />
+            <span>Markets</span>
           </button>
 
           <button

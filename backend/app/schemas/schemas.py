@@ -674,10 +674,14 @@ class SignatureFieldSchema(BaseModel):
 class CarrierFormTemplateResponse(BaseModel):
     id: int
     user_id: int
+    carrier_id: Optional[int] = None
+    product_id: Optional[int] = None
     name: str
     carrier_name: Optional[str] = None
     specialty_line: str = "general_commercial"
     filename: str
+    source_url: Optional[str] = None
+    is_shared: bool = False
     field_count: int = 0
     is_acroform: bool = True
     created_at: datetime
@@ -762,3 +766,98 @@ class PublicSignatureSubmitRequest(BaseModel):
     signature_data_url: Optional[str] = None
     typed_signature: Optional[str] = None
     consent_accepted: bool = True
+
+
+# ==========================================
+# Carrier Knowledge Base & Market Directory Schemas
+# ==========================================
+
+class CarrierUnderwriterContact(BaseModel):
+    name: str
+    title: Optional[str] = None
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    office: Optional[str] = None
+    profile_url: Optional[str] = None
+
+
+class CarrierWordingResponse(BaseModel):
+    id: int
+    carrier_id: int
+    product_id: Optional[int] = None
+    form_code: Optional[str] = None
+    title: str
+    document_type: str = "wording"
+    filename: str
+    source_url: Optional[str] = None
+    page_count: int = 0
+    indexed_in_rag: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+
+class CarrierProductSummary(BaseModel):
+    id: int
+    carrier_id: int
+    carrier_name: Optional[str] = None
+    slug: str
+    name: str
+    specialty_line: str = "general_commercial"
+    category: Optional[str] = None
+    source_url: Optional[str] = None
+    overview_text: Optional[str] = None
+    target_risks: List[str] = []
+    excluded_territories: Optional[str] = None
+    submission_emails: List[str] = []
+    underwriters: List[CarrierUnderwriterContact] = []
+    application_count: int = 0
+    wording_count: int = 0
+    updated_at: datetime
+
+
+class CarrierProductDetail(CarrierProductSummary):
+    applications: List[CarrierFormTemplateResponse] = []
+    wordings: List[CarrierWordingResponse] = []
+
+
+class CarrierResponse(BaseModel):
+    id: int
+    slug: str
+    name: str
+    website: Optional[str] = None
+    portal_url: Optional[str] = None
+    main_phone: Optional[str] = None
+    notes: Optional[str] = None
+    product_count: int = 0
+    application_count: int = 0
+    wording_count: int = 0
+    last_synced_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CarrierCoverageQueryRequest(BaseModel):
+    question: str
+    carrier_id: Optional[int] = None
+    product_id: Optional[int] = None
+    top_k: int = 6
+
+
+class CarrierCoverageCitation(BaseModel):
+    wording_id: Optional[int] = None
+    product_id: Optional[int] = None
+    carrier_name: str
+    product_name: Optional[str] = None
+    form_code: Optional[str] = None
+    title: str
+    section_title: Optional[str] = None
+    excerpt: str
+    score: float = 0.0
+    source_url: Optional[str] = None
+
+
+class CarrierCoverageQueryResponse(BaseModel):
+    question: str
+    answer: str
+    citations: List[CarrierCoverageCitation] = []
+    model_used: str = "local"

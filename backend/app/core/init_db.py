@@ -19,6 +19,9 @@ from app.models.entities import (
     SubmissionJob,
     InboundEmail,
     SignatureRequest,
+    Carrier,
+    CarrierProduct,
+    CarrierWording,
     CarrierFormTemplate,
 )
 
@@ -166,6 +169,23 @@ def init_db():
         if user_cols and "intake_alias" not in user_cols:
             db.execute(text("ALTER TABLE users ADD COLUMN intake_alias VARCHAR(100)"))
             db.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_intake_alias ON users(intake_alias)"))
+            db.commit()
+
+        # Ensure Carrier Knowledge columns exist on existing SQLite carrier_form_templates table
+        cft_cols = [
+            row[1] for row in db.execute(text("PRAGMA table_info(carrier_form_templates)")).fetchall()
+        ]
+        if cft_cols:
+            if "carrier_id" not in cft_cols:
+                db.execute(text("ALTER TABLE carrier_form_templates ADD COLUMN carrier_id INTEGER"))
+            if "product_id" not in cft_cols:
+                db.execute(text("ALTER TABLE carrier_form_templates ADD COLUMN product_id INTEGER"))
+            if "source_url" not in cft_cols:
+                db.execute(text("ALTER TABLE carrier_form_templates ADD COLUMN source_url VARCHAR(500)"))
+            if "sha256" not in cft_cols:
+                db.execute(text("ALTER TABLE carrier_form_templates ADD COLUMN sha256 VARCHAR(64)"))
+            if "is_shared" not in cft_cols:
+                db.execute(text("ALTER TABLE carrier_form_templates ADD COLUMN is_shared BOOLEAN NOT NULL DEFAULT 0"))
             db.commit()
 
         users_missing_alias = db.query(User).filter(

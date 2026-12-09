@@ -9,6 +9,7 @@ import ClientWorkspace from './pages/ClientWorkspace';
 import ClientEditPage from './pages/ClientEditPage';
 import ProducerCopilot from './pages/ProducerCopilot';
 import TemplateEditor from './pages/TemplateEditor';
+import CarrierLibrary from './pages/CarrierLibrary';
 import AdminDashboard from './pages/AdminDashboard';
 import Profile from './pages/Profile';
 import PrivacyPolicy from './pages/PrivacyPolicy';
@@ -268,6 +269,10 @@ export default function App() {
               }
             }}
           />
+        )}
+
+        {activePage === 'markets' && isAuthenticated && (
+          <CarrierLibrary onNavigate={navigateTo} />
         )}
 
         {activePage === 'templates' && isAuthenticated && (

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   FileText,
   PenTool,
@@ -18,15 +18,56 @@ import {
   AlertCircle,
   List,
   FileCheck2,
+  Search,
 } from 'lucide-react';
 import { esignApi } from '../api/esignApi';
 import InteractivePdfFormEditor from './InteractivePdfFormEditor';
+import {
+  EMAIL_CLIENT_OPTIONS,
+  buildEmailComposeUrl,
+  getPreferredEmailClient,
+  isExternalWebmail,
+  setPreferredEmailClient,
+} from '../utils/emailCompose';
 
 export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
   const [templates, setTemplates] = useState([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [templateSearch, setTemplateSearch] = useState('');
+  const [templateCarrierFilter, setTemplateCarrierFilter] = useState('all');
+  const [templateSpecialtyFilter, setTemplateSpecialtyFilter] = useState('all');
   const [requests, setRequests] = useState([]);
   const [loading, setLoading] = useState(true);
+
+  const uniqueCarriers = useMemo(() => {
+    const set = new Set();
+    for (const t of templates) {
+      if (t.carrier_name) set.add(t.carrier_name);
+    }
+    return Array.from(set).sort();
+  }, [templates]);
+
+  const filteredTemplates = useMemo(() => {
+    const q = templateSearch.trim().toLowerCase();
+    return templates.filter((t) => {
+      if (templateCarrierFilter !== 'all' && (t.carrier_name || '') !== templateCarrierFilter) {
+        return false;
+      }
+      if (templateSpecialtyFilter !== 'all' && (t.specialty_line || '') !== templateSpecialtyFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = `${t.name || ''} ${t.carrier_name || ''} ${t.filename || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [templates, templateSearch, templateCarrierFilter, templateSpecialtyFilter]);
+
+  const selectedTemplateObj = useMemo(
+    () => templates.find((t) => String(t.id) === String(selectedTemplateId)) || null,
+    [templates, selectedTemplateId]
+  );
 
   // Active in-PDF editing session
   const [selectedReq, setSelectedReq] = useState(null);
@@ -52,6 +93,7 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
   const [error, setError] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
   const [copiedKey, setCopiedKey] = useState(null);
+  const [emailProvider, setEmailProvider] = useState(() => getPreferredEmailClient());
 
   const loadTemplatesAndRequests = async () => {
     if (!submission?.id) return;
@@ -291,12 +333,12 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
 
   const getMailtoHref = (req) => {
     const url = getSignUrl(req);
-    const to = encodeURIComponent(editMeta.signer_email || req.signer_email || '');
-    const subject = encodeURIComponent(`Please Review & Sign: ${editMeta.title || req.title}`);
-    const body = encodeURIComponent(
-      `Hi ${editMeta.signer_name || req.signer_name || 'there'},\n\nPlease review, update any figures if needed, and electronically sign your renewal application directly on the form here (no login required):\n${url}\n\nThank you!`
-    );
-    return `mailto:${to}?subject=${subject}&body=${body}`;
+    return buildEmailComposeUrl({
+      to: editMeta.signer_email || req.signer_email || '',
+      subject: `Please Review & Sign: ${editMeta.title || req.title}`,
+      body: `Hi ${editMeta.signer_name || req.signer_name || 'there'},\n\nPlease review, update any figures if needed, and electronically sign your renewal application directly on the form here (no login required):\n${url}\n\nThank you!`,
+      provider: emailProvider,
+    });
   };
 
   const getSignUrl = (req) => `${window.location.origin}/sign/${req.token}`;
@@ -339,11 +381,24 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
         )}
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px' }}>
-          {/* Option 1: Pick from Saved Carrier Form Library */}
-          <div style={{ padding: '14px', borderRadius: '10px', background: '#F8FAFC', border: '1px solid #E2E8F0' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 700, color: '#0F172A', marginBottom: '8px' }}>
-              <FolderOpen size={15} color="#2563EB" />
-              <span>1. Pick from Saved Carrier Forms ({templates.length})</span>
+          {/* Option 1: Pick from Saved Carrier Form Library (Searchable) */}
+          <div style={{ padding: '14px', borderRadius: '10px', background: '#F8FAFC', border: '1px solid #E2E8F0', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 700, color: '#0F172A' }}>
+                <FolderOpen size={15} color="#2563EB" />
+                <span>1. Pick from Saved Carrier Forms ({filteredTemplates.length} / {templates.length})</span>
+              </div>
+              {selectedTemplateObj && !selectedTemplateObj.is_shared && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteTemplate(Number(selectedTemplateId))}
+                  className="btn btn-ghost btn-sm"
+                  style={{ color: '#DC2626', padding: '4px 6px' }}
+                  title="Delete selected personal template from library"
+                >
+                  <Trash2 size={13} />
+                </button>
+              )}
             </div>
 
             {templates.length === 0 ? (
@@ -351,33 +406,103 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                 No carrier forms saved yet. Upload a blank carrier PDF on the right with <strong>Save to Library</strong> checked — next time you can open it in 1 click.
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <div style={{ display: 'flex', gap: '6px' }}>
+              <>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
                   <select
                     className="form-select"
-                    value={selectedTemplateId}
-                    onChange={(e) => setSelectedTemplateId(e.target.value)}
-                    style={{ flex: 1, fontSize: '12.5px', padding: '7px 10px' }}
+                    value={templateCarrierFilter}
+                    onChange={(e) => setTemplateCarrierFilter(e.target.value)}
+                    style={{ fontSize: '12px', padding: '5px 8px' }}
                   >
-                    <option value="">Choose a carrier PDF form...</option>
-                    {templates.map((t) => (
-                      <option key={t.id} value={String(t.id)}>
-                        {t.carrier_name ? `${t.carrier_name} — ` : ''}{t.name} ({t.field_count} fields)
-                      </option>
+                    <option value="all">All Carriers ({uniqueCarriers.length})</option>
+                    {uniqueCarriers.map((c) => (
+                      <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
-                  {selectedTemplateId && (
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteTemplate(Number(selectedTemplateId))}
-                      className="btn btn-ghost btn-sm"
-                      style={{ color: '#DC2626', padding: '6px' }}
-                      title="Delete selected template from library"
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                  <select
+                    className="form-select"
+                    value={templateSpecialtyFilter}
+                    onChange={(e) => setTemplateSpecialtyFilter(e.target.value)}
+                    style={{ fontSize: '12px', padding: '5px 8px' }}
+                  >
+                    <option value="all">All Risk Lines</option>
+                    <option value="general_commercial">General Commercial / Property</option>
+                    <option value="construction">Construction &amp; Trades</option>
+                    <option value="marine">Marine &amp; Watercraft</option>
+                    <option value="cyber_ai">Cyber, Tech &amp; Professional</option>
+                    <option value="environmental">Environmental &amp; Pollution</option>
+                  </select>
+                </div>
+
+                <div style={{ position: 'relative' }}>
+                  <Search size={13} color="#64748B" style={{ position: 'absolute', left: '9px', top: '50%', transform: 'translateY(-50%)' }} />
+                  <input
+                    type="text"
+                    className="form-input"
+                    value={templateSearch}
+                    onChange={(e) => setTemplateSearch(e.target.value)}
+                    placeholder="Search forms by risk (e.g. Contractors, Marine, Homeowners, Cyber)..."
+                    style={{ fontSize: '12px', padding: '6px 8px 6px 28px', width: '100%' }}
+                  />
+                </div>
+
+                <div
+                  style={{
+                    maxHeight: '165px',
+                    overflowY: 'auto',
+                    borderRadius: '8px',
+                    border: '1px solid #E2E8F0',
+                    background: '#FFFFFF',
+                  }}
+                >
+                  {filteredTemplates.length === 0 ? (
+                    <div style={{ padding: '12px', fontSize: '12px', color: '#64748B', textAlign: 'center' }}>
+                      No matching carrier forms. Try clearing the search or filter.
+                    </div>
+                  ) : (
+                    filteredTemplates.slice(0, 80).map((t) => {
+                      const isSel = String(t.id) === String(selectedTemplateId);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setSelectedTemplateId(String(t.id))}
+                          style={{
+                            width: '100%',
+                            textAlign: 'left',
+                            padding: '7px 10px',
+                            border: 'none',
+                            borderBottom: '1px solid #F1F5F9',
+                            background: isSel ? '#EFF6FF' : 'transparent',
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: '12px', fontWeight: isSel ? 700 : 600, color: isSel ? '#1D4ED8' : '#0F172A', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {t.name}
+                            </div>
+                            <div style={{ fontSize: '10.5px', color: '#64748B' }}>
+                              {t.carrier_name || 'Custom'} • {String(t.specialty_line || '').replace(/_/g, ' ')}
+                            </div>
+                          </div>
+                          <span style={{ fontSize: '10.5px', fontWeight: 600, color: '#475569', background: '#F1F5F9', padding: '2px 6px', borderRadius: '999px', whiteSpace: 'nowrap' }}>
+                            {t.field_count} fields
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                  {filteredTemplates.length > 80 && (
+                    <div style={{ padding: '6px 10px', fontSize: '11px', color: '#64748B', background: '#F8FAFC', textAlign: 'center' }}>
+                      Showing first 80 of {filteredTemplates.length} forms — type above to narrow results.
+                    </div>
                   )}
                 </div>
+
                 <button
                   type="button"
                   disabled={creating || !selectedTemplateId}
@@ -386,9 +511,9 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                   style={{ alignSelf: 'flex-start', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
                 >
                   <FileText size={14} />
-                  <span>{creating ? 'Loading PDF...' : 'Open Carrier Form on This Deal'}</span>
+                  <span>{creating ? 'Loading PDF...' : 'Open Selected Carrier Form on This Deal'}</span>
                 </button>
-              </div>
+              </>
             )}
           </div>
 
@@ -490,15 +615,44 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                 <span>{copiedKey === `top_link_${selectedReq.id}` ? 'Client Link Copied!' : 'Copy Client Link'}</span>
               </button>
 
-              <a
-                href={getMailtoHref(selectedReq)}
-                className="btn btn-secondary btn-sm"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', textDecoration: 'none', borderColor: '#93C5FD', color: '#1D4ED8' }}
-                title="Open your email app pre-filled with the client's direct PDF signing link"
-              >
-                <Mail size={13} />
-                <span>Email Client</span>
-              </a>
+              <div style={{ display: 'inline-flex', alignItems: 'center', borderRadius: '8px', overflow: 'hidden', border: '1px solid #93C5FD', background: '#FFFFFF' }}>
+                <a
+                  href={getMailtoHref(selectedReq)}
+                  target={isExternalWebmail(emailProvider) ? '_blank' : undefined}
+                  rel={isExternalWebmail(emailProvider) ? 'noreferrer' : undefined}
+                  className="btn btn-secondary btn-sm"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', textDecoration: 'none', border: 'none', borderRadius: 0, color: '#1D4ED8' }}
+                  title="Open pre-filled email with the client's direct PDF signing link"
+                >
+                  <Mail size={13} />
+                  <span>Email Client</span>
+                </a>
+                <select
+                  aria-label="Email client preference"
+                  value={emailProvider}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setEmailProvider(next);
+                    setPreferredEmailClient(next);
+                  }}
+                  style={{
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    color: '#1E40AF',
+                    background: '#EFF6FF',
+                    border: 'none',
+                    borderLeft: '1px solid #BFDBFE',
+                    padding: '6px 6px',
+                    cursor: 'pointer',
+                    outline: 'none',
+                  }}
+                  title="Choose how Email Client opens (Gmail Web, Outlook Web, or default Mail App)"
+                >
+                  {EMAIL_CLIENT_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>{opt.shortLabel}</option>
+                  ))}
+                </select>
+              </div>
 
               <a
                 href={getSignUrl(selectedReq)}

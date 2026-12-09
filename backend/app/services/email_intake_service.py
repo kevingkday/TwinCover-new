@@ -63,6 +63,15 @@ VALID_ATTACHMENT_EXTENSIONS = {
 }
 
 EMAIL_REGEX = re.compile(r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})")
+
+
+def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """Ensure datetimes returned from SQLite (naive UTC) always carry explicit UTC tzinfo."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 SIGNATURE_LOGO_REGEX = re.compile(r"^(image\d{3}|outlook-[a-z0-9_-]+)\.(png|jpe?g|gif)$", re.I)
 COMPANY_ENTITY_REGEX = re.compile(
     r"([A-Z0-9][A-Za-z0-9&'.,\- ]{2,80}?\b(?:Inc\.?|Ltd\.?|Limited|LLC|L\.L\.C\.|Corp\.?|Corporation|LLP|LP|Co\.|Company))",
@@ -607,9 +616,10 @@ class EmailIntakeService:
         email_row.attachments_meta_json = json.dumps(attachments_meta)
 
         # 2. Persist the raw email thread as an immutable `email_thread` EvidenceArtifact
+        received_dt = _as_utc(email_row.received_at) if isinstance(email_row.received_at, datetime) else None
         received_iso = (
-            email_row.received_at.isoformat()
-            if isinstance(email_row.received_at, datetime)
+            received_dt.isoformat()
+            if received_dt is not None
             else str(email_row.received_at or datetime.now(timezone.utc).isoformat())
         )
         received_short = received_iso[:16].replace("T", " ")
@@ -851,8 +861,8 @@ class EmailIntakeService:
             "inferred_client_name": inferred_company,
             "inferred_contact_email": inferred_email,
             "inferred_contact_name": inferred_contact,
-            "received_at": email_row.received_at,
-            "created_at": email_row.created_at,
+            "received_at": _as_utc(email_row.received_at),
+            "created_at": _as_utc(email_row.created_at),
         }
 
     def process_inbound_email(
@@ -909,7 +919,7 @@ class EmailIntakeService:
             match_status=match_status,
             match_reason=match_reason,
             match_confidence=confidence,
-            received_at=payload.received_at or datetime.now(timezone.utc),
+            received_at=_as_utc(payload.received_at) or datetime.now(timezone.utc),
         )
         db.add(email_row)
         db.commit()

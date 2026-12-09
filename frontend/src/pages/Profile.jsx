@@ -16,6 +16,11 @@ import {
 } from 'lucide-react';
 import { authApi } from '../api/authApi';
 import { downloadIntakeVCard } from '../api/intakeApi';
+import {
+  EMAIL_CLIENT_OPTIONS,
+  getPreferredEmailClient,
+  setPreferredEmailClient,
+} from '../utils/emailCompose';
 
 export default function Profile({ onProfileUpdated, onLogout }) {
   const cachedUser = authApi.getCurrentUser();
@@ -27,6 +32,7 @@ export default function Profile({ onProfileUpdated, onLogout }) {
   const [error, setError] = useState(null);
   const [success, setSuccess] = useState(null);
   const [copiedIntake, setCopiedIntake] = useState(false);
+  const [emailClient, setEmailClient] = useState(() => getPreferredEmailClient());
 
   const intakeEmail = user?.intake_email || '';
 
@@ -379,6 +385,35 @@ export default function Profile({ onProfileUpdated, onLogout }) {
         <p style={{ fontSize: '12px', color: '#64748B', marginTop: '10px', marginBottom: 0, lineHeight: 1.5 }}>
           Save <strong>TwinCover</strong> to your contacts once, then simply type <code>TwinCover</code> in <strong>Forward</strong> or <strong>BCC</strong>. Matched emails and PDFs file straight into the deal&apos;s Immutable Evidence Vault; new prospects land in your <strong>Intake Inbox</strong>.
         </p>
+      </div>
+
+      {/* Preferred Email Client Card */}
+      <div className="glass-panel" style={{ padding: '22px 24px', marginTop: '20px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', flexWrap: 'wrap' }}>
+          <div>
+            <h2 style={{ fontSize: '16px', fontWeight: 700, color: '#0F172A', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <Mail size={16} color="#2563EB" />
+              <span>Preferred Email Compose App</span>
+            </h2>
+            <p style={{ fontSize: '12.5px', color: '#64748B', margin: '4px 0 0 0' }}>
+              Choose how <strong>Email Client</strong> and carrier submission email links open from TwinCover (no Windows <code>mailto:</code> popup required for Gmail Web).
+            </p>
+          </div>
+          <select
+            className="form-select"
+            value={emailClient}
+            onChange={(e) => {
+              const next = e.target.value;
+              setEmailClient(next);
+              setPreferredEmailClient(next);
+            }}
+            style={{ minWidth: '210px', fontSize: '13px' }}
+          >
+            {EMAIL_CLIENT_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>{opt.label}</option>
+            ))}
+          </select>
+        </div>
       </div>
     </div>
   );

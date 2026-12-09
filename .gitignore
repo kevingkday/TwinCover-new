@@ -20,6 +20,7 @@ __pycache__/
 test_twincover.db
 test_email_intake.db
 test_esign.db
+test_carriers.db
 twincover.db*
 .pytest_cache/
 .env

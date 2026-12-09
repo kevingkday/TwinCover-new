@@ -19,6 +19,7 @@ from app.api.submissions import router as submissions_router
 from app.api.jobs import router as jobs_router
 from app.api.intake import router as intake_router
 from app.api.esign import router as esign_router
+from app.api.carriers import router as carriers_router
 from app.schemas.schemas import IntakeWebhookPayload
 from app.services.email_intake_service import email_intake_service
 from app.services.job_queue import job_queue
@@ -121,6 +122,7 @@ app.include_router(submissions_router, prefix=settings.API_V1_STR)
 app.include_router(jobs_router, prefix=settings.API_V1_STR)
 app.include_router(intake_router, prefix=settings.API_V1_STR)
 app.include_router(esign_router, prefix=settings.API_V1_STR)
+app.include_router(carriers_router, prefix=settings.API_V1_STR)
 
 
 @app.get("/")

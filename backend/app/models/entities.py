@@ -351,24 +351,111 @@ class SignatureRequest(Base):
     broker = relationship("User")
 
 
+class Carrier(Base):
+    """
+    Master Carrier / MGA Directory (`carriers`).
+    Stores insurance markets (e.g., Premier Group, SPG Canada, Cansure, Intact)
+    along with their products, fillable applications, wordings, and underwriter contacts.
+    """
+    __tablename__ = "carriers"
+
+    id = Column(Integer, primary_key=True, index=True)
+    slug = Column(String(120), unique=True, index=True, nullable=False)
+    name = Column(String(255), nullable=False, index=True)
+    website = Column(String(255), nullable=True)
+    portal_url = Column(String(255), nullable=True)
+    main_phone = Column(String(100), nullable=True)
+    notes = Column(Text, nullable=True)
+    last_synced_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    products = relationship("CarrierProduct", back_populates="carrier", cascade="all, delete-orphan")
+    wordings = relationship("CarrierWording", back_populates="carrier", cascade="all, delete-orphan")
+    form_templates = relationship("CarrierFormTemplate", back_populates="carrier")
+
+
+class CarrierProduct(Base):
+    """
+    Carrier Product / Risk Class (`carrier_products`).
+    Captures appetite, target occupancies, exclusions, submission emails,
+    and underwriter contacts for a specific risk line offered by a carrier.
+    """
+    __tablename__ = "carrier_products"
+
+    id = Column(Integer, primary_key=True, index=True)
+    carrier_id = Column(Integer, ForeignKey("carriers.id", ondelete="CASCADE"), nullable=False, index=True)
+    slug = Column(String(200), nullable=False, index=True)
+    name = Column(String(255), nullable=False, index=True)
+    specialty_line = Column(String(100), nullable=False, default="general_commercial", index=True)
+    category = Column(String(150), nullable=True)
+    source_url = Column(String(500), nullable=True, index=True)
+    overview_text = Column(Text, nullable=True)
+    target_risks_json = Column(Text, nullable=False, default="[]")
+    excluded_territories = Column(String(255), nullable=True)
+    submission_emails_json = Column(Text, nullable=False, default="[]")
+    underwriters_json = Column(Text, nullable=False, default="[]")
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    carrier = relationship("Carrier", back_populates="products")
+    wordings = relationship("CarrierWording", back_populates="product")
+    form_templates = relationship("CarrierFormTemplate", back_populates="product")
+
+
+class CarrierWording(Base):
+    """
+    Carrier Policy Wordings, Endorsements & Brochures (`carrier_wordings`).
+    Stored locally and indexed into the shared ChromaDB Carrier Knowledge Base
+    so TwinCover can answer coverage questions with exact form citations.
+    """
+    __tablename__ = "carrier_wordings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    carrier_id = Column(Integer, ForeignKey("carriers.id", ondelete="CASCADE"), nullable=False, index=True)
+    product_id = Column(Integer, ForeignKey("carrier_products.id", ondelete="SET NULL"), nullable=True, index=True)
+    form_code = Column(String(100), nullable=True, index=True)
+    title = Column(String(500), nullable=False)
+    document_type = Column(String(50), nullable=False, default="wording")  # wording, endorsement, brochure, other
+    filename = Column(String(255), nullable=False)
+    file_path = Column(String(500), nullable=False)
+    source_url = Column(String(500), nullable=True)
+    sha256 = Column(String(64), nullable=True, index=True)
+    page_count = Column(Integer, nullable=False, default=0)
+    raw_text = Column(Text, nullable=True)
+    indexed_in_rag = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+    carrier = relationship("Carrier", back_populates="wordings")
+    product = relationship("CarrierProduct", back_populates="wordings")
+
+
 class CarrierFormTemplate(Base):
     """
     Reusable Carrier Fillable PDF Library (`carrier_form_templates`).
-    Brokers upload blank fillable carrier applications once (SPG Canada, Intact, Cansure, BOR, etc.)
-    and reuse them across any client/submission with automatic DB pre-filling.
+    Brokers upload blank fillable carrier applications once (Premier, SPG Canada, Intact, Cansure, BOR, etc.)
+    or ingest them from carrier catalogs, and reuse them across any client/submission with automatic DB pre-filling.
     """
     __tablename__ = "carrier_form_templates"
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    carrier_id = Column(Integer, ForeignKey("carriers.id", ondelete="SET NULL"), nullable=True, index=True)
+    product_id = Column(Integer, ForeignKey("carrier_products.id", ondelete="SET NULL"), nullable=True, index=True)
     name = Column(String(255), nullable=False)
     carrier_name = Column(String(255), nullable=True)
     specialty_line = Column(String(100), nullable=False, default="general_commercial")
     filename = Column(String(255), nullable=False)
     file_path = Column(String(500), nullable=False)
+    source_url = Column(String(500), nullable=True)
+    sha256 = Column(String(64), nullable=True, index=True)
+    is_shared = Column(Boolean, default=False, nullable=False)
     fields_schema_json = Column(Text, nullable=False, default="[]")
     legal_notice_text = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     user = relationship("User")
+    carrier = relationship("Carrier", back_populates="form_templates")
+    product = relationship("CarrierProduct", back_populates="form_templates")
