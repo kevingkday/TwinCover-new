@@ -225,6 +225,7 @@ class SubmissionJobQueue:
                                     if art.artifact_type == "email_thread"
                                     else f"Email Attachment: {orig_name}"
                                 ),
+                                thread_key=meta.get("thread_key") if art.artifact_type == "email_thread" else None,
                             )
                     except Exception as rag_exc:
                         logger.warning(f"ChromaDB indexing skipped for art_{art.id}: {rag_exc}")

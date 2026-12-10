@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import pytest
 from fastapi.testclient import TestClient
@@ -395,4 +396,91 @@ def test_subject_company_inference_logo_filtering_and_custom_override(client: Te
     assert create_resp.status_code == 201
     assert create_resp.json()["client_name"] == "MarjanDaVinci Laser & Cosmetics Inc."
     assert len(create_resp.json()["artifact_ids"]) == 2  # email_thread + BOR_Letter.pdf
+
+
+def test_email_thread_consolidation_and_attachment_dedup(client: TestClient):
+    """
+    Multiple replies on the same email thread should consolidate into 1 canonical `email_thread`
+    EvidenceArtifact (latest email body + compact per-turn updates_log) and deduplicate identical
+    re-attached PDFs by SHA-256 so RAG and synthesis never ingest duplicate thread copies.
+    """
+    user, _headers, _client_obj, sub = _register_broker_and_deal(client, "threadcons")
+    secret_headers = {"X-TwinCover-Intake-Secret": settings.INTAKE_WEBHOOK_SECRET}
+    same_pdf_b64 = base64.b64encode(b"%PDF-1.4 Identical SOV Attachment Content").decode("ascii")
+
+    # Turn 1: Initial email with SOV PDF
+    r1 = client.post(
+        "/api/intake/webhook",
+        json={
+            "intake_alias": user["intake_alias"],
+            "deal_submission_id": sub["id"],
+            "message_id": "<thread-turn-1@client.ca>",
+            "from_address": "owner@client.ca",
+            "from_name": "Vahid",
+            "to_addresses": [sub["deal_intake_email"]],
+            "subject": "Fwd: Statement of Values",
+            "body_text": "Initial SOV values: Equipment $560,000, Stock $50,000.",
+            "attachments": [
+                {
+                    "filename": "SOV.pdf",
+                    "content_type": "application/pdf",
+                    "size": 41,
+                    "content_base64": same_pdf_b64,
+                }
+            ],
+        },
+        headers=secret_headers,
+    )
+    assert r1.status_code == 200
+
+    # Turn 2: Reply on same thread (Re: Statement of Values) re-attaching the exact same PDF
+    r2 = client.post(
+        "/api/intake/webhook",
+        json={
+            "intake_alias": user["intake_alias"],
+            "deal_submission_id": sub["id"],
+            "message_id": "<thread-turn-2@client.ca>",
+            "in_reply_to": "<thread-turn-1@client.ca>",
+            "from_address": "owner@client.ca",
+            "from_name": "Vahid",
+            "to_addresses": [sub["deal_intake_email"]],
+            "subject": "Re: Statement of Values",
+            "body_text": (
+                "Confirmed — please update Equipment to $600,000.\n\n"
+                "On Dec 4, 2026 at 2:00 PM Kevin wrote:\n"
+                "Initial SOV values: Equipment $560,000, Stock $50,000."
+            ),
+            "attachments": [
+                {
+                    "filename": "SOV.pdf",
+                    "content_type": "application/pdf",
+                    "size": 41,
+                    "content_base64": same_pdf_b64,
+                }
+            ],
+        },
+        headers=secret_headers,
+    )
+    assert r2.status_code == 200
+
+    db = TestingSessionLocal()
+    try:
+        arts = db.query(EvidenceArtifact).filter(EvidenceArtifact.submission_id == sub["id"]).all()
+        thread_arts = [a for a in arts if a.artifact_type == "email_thread"]
+        pdf_arts = [a for a in arts if a.artifact_type == "pdf"]
+
+        # Exactly 1 consolidated thread artifact + 1 deduplicated PDF attachment
+        assert len(thread_arts) == 1
+        assert len(pdf_arts) == 1
+
+        meta = json.loads(thread_arts[0].metadata_json or "{}")
+        raw = json.loads(thread_arts[0].raw_text_or_transcript or "{}")
+        assert meta["message_count"] == 2
+        assert len(meta["updates_log"]) == 2
+        assert "update Equipment to $600,000" in meta["updates_log"][1]["delta_summary"]
+        assert "On Dec 4, 2026" not in meta["updates_log"][1]["delta_summary"]
+        assert "update Equipment to $600,000" in raw["text"]
+    finally:
+        db.close()
+
 

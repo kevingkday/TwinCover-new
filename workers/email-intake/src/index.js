@@ -455,6 +455,84 @@ export default {
       return jsonResponse({ status: 'acked', queue_id: queueId });
     }
 
+    // POST /notify/email — relay transactional broker notifications via SendGrid (secret stored on Cloudflare)
+    if (url.pathname === '/notify/email' && request.method === 'POST') {
+      const apiKey = (env.SENDGRID_API_KEY || '').trim();
+      if (!apiKey) {
+        return jsonResponse(
+          { sent: false, detail: 'SENDGRID_API_KEY secret is not configured on this Cloudflare Worker.' },
+          503
+        );
+      }
+
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse({ sent: false, detail: 'Invalid JSON payload' }, 400);
+      }
+
+      const toEmail = String(body.to || '').trim();
+      const subject = String(body.subject || '').trim();
+      const textBody = String(body.text || '');
+      const htmlBody = body.html ? String(body.html) : '';
+      if (!toEmail || !subject) {
+        return jsonResponse({ sent: false, detail: 'Fields "to" and "subject" are required.' }, 400);
+      }
+
+      const rawFrom = String(
+        body.from || env.NOTIFICATION_FROM_EMAIL || `TwinCover <notifications@${env.INTAKE_EMAIL_DOMAIN || 'twincover.com'}>`
+      ).trim();
+      const fromMatch = rawFrom.match(/^(.*)<([^>]+)>$/);
+      const fromObj = fromMatch
+        ? { email: fromMatch[2].trim(), name: fromMatch[1].trim().replace(/^["']|["']$/g, '') || 'TwinCover' }
+        : { email: rawFrom, name: 'TwinCover' };
+
+      const content = [{ type: 'text/plain', value: textBody || subject }];
+      if (htmlBody) {
+        content.push({ type: 'text/html', value: htmlBody });
+      }
+
+      const sgPayload = {
+        personalizations: [{ to: [{ email: toEmail }] }],
+        from: fromObj,
+        subject,
+        content,
+      };
+
+      if (Array.isArray(body.attachments) && body.attachments.length > 0) {
+        sgPayload.attachments = body.attachments.map((att) => ({
+          content: att.content_base64 || att.content,
+          type: att.content_type || 'application/pdf',
+          filename: att.filename || 'document.pdf',
+          disposition: 'attachment',
+        }));
+      }
+
+      try {
+        const sgResp = await fetch('https://api.sendgrid.com/v3/mail/send', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(sgPayload),
+        });
+        if (sgResp.ok) {
+          console.log(JSON.stringify({ event: 'sendgrid_notify_sent', to: toEmail, subject }));
+          return jsonResponse({ sent: true, transport: 'cloudflare_sendgrid', status_code: sgResp.status });
+        }
+        const errText = await sgResp.text().catch(() => '');
+        console.log(JSON.stringify({ event: 'sendgrid_notify_error', status: sgResp.status, error: errText.slice(0, 300) }));
+        return jsonResponse(
+          { sent: false, transport: 'cloudflare_sendgrid', detail: `SendGrid HTTP ${sgResp.status}: ${errText.slice(0, 200)}` },
+          502
+        );
+      } catch (err) {
+        return jsonResponse({ sent: false, transport: 'cloudflare_sendgrid', detail: String(err) }, 502);
+      }
+    }
+
     return jsonResponse({ detail: 'Not found' }, 404);
   },
 };

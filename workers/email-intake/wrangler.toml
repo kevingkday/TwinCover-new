@@ -16,6 +16,8 @@ SOVEREIGN_API_URL = "https://api.twincover.com"
 INTAKE_EMAIL_DOMAIN = "twincover.com"
 
 # Set via: wrangler secret put INTAKE_WEBHOOK_SECRET
+# Outbound broker signature notifications via SendGrid:
+# wrangler secret put SENDGRID_API_KEY
 # Optional Cloudflare Access Service Token secrets if api.twincover.com is behind Zero Trust:
 # wrangler secret put CF_ACCESS_CLIENT_ID
 # wrangler secret put CF_ACCESS_CLIENT_SECRET

@@ -117,10 +117,25 @@ def extract_domain(email_address: Optional[str]) -> Optional[str]:
     return email_address.strip().lower().split("@")[-1].strip("> ")
 
 
+def _normalize_thread_subject(subject: Optional[str]) -> str:
+    """Normalize an email subject for thread grouping by stripping Re:/Fwd:/FW: prefixes."""
+    if not subject:
+        return "(no subject)"
+    s = re.sub(r"^(?:(?:re|fwd|fw|aw)\s*:\s*)+", "", subject.strip(), flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip().lower()
+    return s or "(no subject)"
+
+
+def _compute_thread_key(submission_id: int, subject: Optional[str]) -> str:
+    """Deterministic per-deal thread identifier used to consolidate artifacts and RAG chunks."""
+    norm = _normalize_thread_subject(subject)
+    return hashlib.sha1(f"sub:{submission_id}:{norm}".encode("utf-8")).hexdigest()[:12]
+
+
 def clean_email_body(body_text: Optional[str]) -> str:
     """
-    Trim trailing quoted reply chains and boilerplate email signatures for AI/UI display
-    while preserving the full raw body in `inbound_emails.body_text` and the Evidence Vault.
+    Trim trailing quoted reply chains, forwarded headers, and boilerplate email signatures
+    so only the newest message delta is extracted for UI snippets and update logs.
     """
     if not body_text:
         return ""
@@ -138,13 +153,23 @@ def clean_email_body(body_text: Optional[str]) -> str:
             break
         if re.match(r"^(CONFIDENTIALITY NOTICE|This e-?mail and any attachments are confidential)", stripped, re.I):
             break
-        # Trim quoted reply chains ONLY if we already have meaningful content above
-        if cleaned_lines and (
-            re.match(r"^On .+ wrote:\s*$", stripped)
-            or re.match(r"^-{2,}\s*Original Message\s*-{2,}$", stripped, re.I)
-            or stripped.startswith(">")
-        ):
-            break
+        # Trim quoted reply / forward chains ONLY if we already have meaningful content above
+        if cleaned_lines:
+            if (
+                re.match(r"^On .+ wrote:\s*$", stripped)
+                or re.match(r"^-{2,}\s*(?:Original Message|Forwarded message)\s*-{2,}$", stripped, re.I)
+                or re.match(r"^Begin forwarded message:\s*$", stripped, re.I)
+                or stripped.startswith(">")
+            ):
+                break
+            # Gmail wrapped "On Wed, Dec 9, 2026 at 12:04 PM ... \n wrote:"
+            if re.match(r"^On\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|[A-Z][a-z]{2,8}\s+\d)", stripped) and idx + 1 < len(lines) and "wrote:" in lines[idx + 1]:
+                break
+            # Outlook inline quote header: "From: ..." followed shortly by "Sent:" or "Date:"
+            if re.match(r"^From:\s+.+", stripped, re.I):
+                lookahead = "\n".join(lines[idx + 1 : idx + 4])
+                if re.search(r"^(?:Sent|Date):\s+", lookahead, re.I | re.M):
+                    break
         if stripped.startswith(">"):
             continue
         cleaned_lines.append(line)
@@ -566,25 +591,56 @@ class EmailIntakeService:
         attachments_meta: List[Dict[str, Any]] = json.loads(email_row.attachments_meta_json or "[]")
         linked_attachment_refs: List[Dict[str, Any]] = []
 
-        # 1. Promote staged attachments into the Immutable Evidence Vault
+        # 1. Promote staged attachments into the Immutable Evidence Vault (deduplicated by SHA-256 per deal)
+        existing_sub_artifacts = (
+            db.query(EvidenceArtifact)
+            .filter(EvidenceArtifact.submission_id == submission.id)
+            .all()
+        )
+        existing_att_by_sha: Dict[str, EvidenceArtifact] = {}
+        for ea in existing_sub_artifacts:
+            if ea.artifact_type == "email_thread":
+                continue
+            try:
+                ea_meta = json.loads(ea.metadata_json or "{}")
+            except Exception:
+                ea_meta = {}
+            sha_val = ea_meta.get("sha256_hash")
+            if sha_val:
+                existing_att_by_sha[sha_val] = ea
+
         for att in attachments_meta:
             staged_path = att.get("staged_path")
             if not staged_path or not os.path.exists(staged_path):
                 continue
             orig_filename = att.get("filename") or os.path.basename(staged_path)
+            with open(staged_path, "rb") as f:
+                file_bytes = f.read()
+            file_sha = hashlib.sha256(file_bytes).hexdigest()
+            art_type = att.get("artifact_type") or detect_intake_artifact_type(orig_filename, att.get("content_type"))
+
+            if file_sha in existing_att_by_sha:
+                dup_art = existing_att_by_sha[file_sha]
+                att["artifact_id"] = dup_art.id
+                att["deduplicated"] = True
+                linked_attachment_refs.append({
+                    "artifact_id": dup_art.id,
+                    "artifact_key": f"art_{dup_art.id}",
+                    "filename": orig_filename,
+                    "artifact_type": dup_art.artifact_type,
+                    "size": len(file_bytes),
+                })
+                continue
+
             safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", orig_filename)
             dest_path = os.path.join(vault_dir, f"immutable_{uuid.uuid4().hex[:10]}_{safe_name}")
             shutil.copy2(staged_path, dest_path)
 
-            with open(dest_path, "rb") as f:
-                file_bytes = f.read()
-
-            art_type = att.get("artifact_type") or detect_intake_artifact_type(orig_filename, att.get("content_type"))
             att_meta = {
                 "original_filename": orig_filename,
                 "content_type": att.get("content_type") or "application/octet-stream",
                 "file_size": len(file_bytes),
-                "sha256_hash": hashlib.sha256(file_bytes).hexdigest(),
+                "sha256_hash": file_sha,
                 "is_immutable": True,
                 "source": "email_intake",
                 "inbound_email_id": email_row.id,
@@ -603,6 +659,7 @@ class EmailIntakeService:
             db.commit()
             db.refresh(att_art)
 
+            existing_att_by_sha[file_sha] = att_art
             att["artifact_id"] = att_art.id
             created_artifact_ids.append(att_art.id)
             linked_attachment_refs.append({
@@ -615,7 +672,8 @@ class EmailIntakeService:
 
         email_row.attachments_meta_json = json.dumps(attachments_meta)
 
-        # 2. Persist the raw email thread as an immutable `email_thread` EvidenceArtifact
+        # 2. Consolidate into 1 canonical `email_thread` EvidenceArtifact per thread per deal
+        #    (keeps only the most recent email's full text for RAG/tokens + a compact per-turn updates_log)
         received_dt = _as_utc(email_row.received_at) if isinstance(email_row.received_at, datetime) else None
         received_iso = (
             received_dt.isoformat()
@@ -625,6 +683,33 @@ class EmailIntakeService:
         received_short = received_iso[:16].replace("T", " ")
         to_list = json.loads(email_row.to_addresses_json or "[]")
         cc_list = json.loads(email_row.cc_addresses_json or "[]")
+
+        norm_subject = _normalize_thread_subject(email_row.subject)
+        thread_key = _compute_thread_key(submission.id, email_row.subject)
+
+        # Find an existing canonical thread artifact on this deal (by thread_key, in_reply_to, or normalized subject)
+        existing_thread_art: Optional[EvidenceArtifact] = None
+        existing_thread_meta: Dict[str, Any] = {}
+        for ea in existing_sub_artifacts:
+            if ea.artifact_type != "email_thread":
+                continue
+            try:
+                ea_meta = json.loads(ea.metadata_json or "{}")
+            except Exception:
+                ea_meta = {}
+            ea_msg_ids = set(ea_meta.get("message_ids") or [])
+            if ea_meta.get("message_id"):
+                ea_msg_ids.add(ea_meta["message_id"])
+            if (
+                ea_meta.get("thread_key") == thread_key
+                or (email_row.in_reply_to and email_row.in_reply_to in ea_msg_ids)
+                or _normalize_thread_subject(ea_meta.get("subject")) == norm_subject
+            ):
+                existing_thread_art = ea
+                existing_thread_meta = ea_meta
+                if ea_meta.get("thread_key"):
+                    thread_key = ea_meta["thread_key"]
+                break
 
         raw_email_document = (
             f"From: {email_row.from_name + ' ' if email_row.from_name else ''}<{email_row.from_address}>\n"
@@ -637,19 +722,79 @@ class EmailIntakeService:
             + (email_row.body_text or "")
         )
         raw_bytes = raw_email_document.encode("utf-8")
+        raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         safe_subj = re.sub(r"[^a-zA-Z0-9_-]", "_", (email_row.subject or "email")[:40]).strip("_") or "email"
         email_file_path = os.path.join(
-            vault_dir, f"immutable_{uuid.uuid4().hex[:10]}_email_{email_row.id}_{safe_subj}.txt"
+            vault_dir, f"thread_{thread_key}_{safe_subj}.txt"
         )
         with open(email_file_path, "wb") as f:
             f.write(raw_bytes)
 
-        citation_ref = f"Email: {email_row.subject or '(No Subject)'} ({received_short})"
-        cleaned_text = (email_row.cleaned_body_text or email_row.body_text or "").strip()
+        # Remove superseded per-email txt file if we consolidated onto a new canonical thread path
+        if (
+            existing_thread_art
+            and existing_thread_art.file_path
+            and existing_thread_art.file_path != email_file_path
+            and os.path.exists(existing_thread_art.file_path)
+        ):
+            try:
+                os.remove(existing_thread_art.file_path)
+            except OSError:
+                pass
+
+        citation_ref = f"Email Thread: {email_row.subject or '(No Subject)'} (Latest {received_short})"
+        cleaned_delta = clean_email_body(email_row.body_text) or (email_row.cleaned_body_text or "").strip()
+        latest_full_text = (email_row.body_text or cleaned_delta or "").strip()
+
+        # Build compact per-turn updates_log (records what changed without storing duplicate full bodies)
+        prior_updates_log: List[Dict[str, Any]] = list(existing_thread_meta.get("updates_log") or [])
+        if existing_thread_art and not prior_updates_log and existing_thread_meta.get("inbound_email_id"):
+            prior_updates_log.append({
+                "inbound_email_id": existing_thread_meta.get("inbound_email_id"),
+                "message_id": existing_thread_meta.get("message_id"),
+                "from_address": existing_thread_meta.get("from_address"),
+                "from_name": existing_thread_meta.get("from_name"),
+                "subject": existing_thread_meta.get("subject"),
+                "received_at": existing_thread_meta.get("received_at"),
+                "sha256_hash": existing_thread_meta.get("sha256_hash"),
+                "delta_summary": "",
+                "uw_updates": [],
+            })
+
+        if not any(u.get("message_id") == email_row.message_id for u in prior_updates_log):
+            prior_updates_log.append({
+                "inbound_email_id": email_row.id,
+                "message_id": email_row.message_id,
+                "from_address": email_row.from_address,
+                "from_name": email_row.from_name,
+                "subject": email_row.subject,
+                "received_at": received_iso,
+                "sha256_hash": raw_sha256,
+                "delta_summary": cleaned_delta[:350],
+                "attachments": [ref.get("filename") for ref in linked_attachment_refs if ref.get("filename")],
+            })
+
+        # Merge linked attachments across turns (deduplicated by artifact_id)
+        merged_atts_by_id: Dict[int, Dict[str, Any]] = {}
+        for ref in (existing_thread_meta.get("linked_attachments") or []) + linked_attachment_refs:
+            aid = ref.get("artifact_id")
+            if aid is not None:
+                merged_atts_by_id[aid] = ref
+        merged_linked_attachments = list(merged_atts_by_id.values())
+
+        merged_message_ids = sorted(
+            set(existing_thread_meta.get("message_ids") or [])
+            | ({existing_thread_meta["message_id"]} if existing_thread_meta.get("message_id") else set())
+            | {email_row.message_id}
+        )
+
+        # Use the most recent email's full body for RAG/synthesis (it already contains the thread history)
+        rag_text = latest_full_text if latest_full_text else cleaned_delta
 
         email_transcript = {
             "artifact_type": "email_thread",
-            "filename": f"Email — {email_row.subject or '(No Subject)'}",
+            "thread_key": thread_key,
+            "filename": f"Email Thread — {email_row.subject or '(No Subject)'}",
             "reference": citation_ref,
             "from_address": email_row.from_address,
             "from_name": email_row.from_name,
@@ -657,46 +802,63 @@ class EmailIntakeService:
             "cc_addresses": cc_list,
             "subject": email_row.subject,
             "received_at": received_iso,
-            "text": cleaned_text,
+            "text": rag_text,
+            "latest_delta": cleaned_delta,
             "raw_body": email_row.body_text or "",
-            "linked_attachments": linked_attachment_refs,
+            "message_count": len(prior_updates_log),
+            "updates_log": prior_updates_log,
+            "linked_attachments": merged_linked_attachments,
             "segments": [
                 {
                     "reference": citation_ref,
-                    "text": cleaned_text[:3000] if cleaned_text else f"Email from {email_row.from_address}: {email_row.subject}",
+                    "text": rag_text[:4000] if rag_text else f"Email from {email_row.from_address}: {email_row.subject}",
                 }
             ],
-            "engine": "Universal Email Intake",
+            "engine": "Universal Email Intake (Consolidated Thread)",
         }
 
         email_meta = {
-            "original_filename": f"Email: {email_row.subject or '(No Subject)'}",
+            "original_filename": f"Email Thread: {email_row.subject or '(No Subject)'}",
             "content_type": "message/rfc822",
             "file_size": len(raw_bytes),
-            "sha256_hash": hashlib.sha256(raw_bytes).hexdigest(),
+            "sha256_hash": raw_sha256,
             "is_immutable": True,
             "source": "email_intake",
+            "thread_key": thread_key,
+            "normalized_subject": norm_subject,
             "inbound_email_id": email_row.id,
             "message_id": email_row.message_id,
+            "message_ids": merged_message_ids,
+            "message_count": len(prior_updates_log),
+            "updates_log": prior_updates_log,
             "from_address": email_row.from_address,
             "from_name": email_row.from_name,
             "subject": email_row.subject,
             "received_at": received_iso,
-            "linked_attachments": linked_attachment_refs,
+            "linked_attachments": merged_linked_attachments,
         }
 
-        email_art = EvidenceArtifact(
-            submission_id=submission.id,
-            client_id=submission.client_id,
-            broker_id=user.id,
-            artifact_type="email_thread",
-            file_path=email_file_path,
-            raw_text_or_transcript=json.dumps(email_transcript),
-            metadata_json=json.dumps(email_meta),
-        )
-        db.add(email_art)
-        db.commit()
-        db.refresh(email_art)
+        if existing_thread_art:
+            existing_thread_art.file_path = email_file_path
+            existing_thread_art.raw_text_or_transcript = json.dumps(email_transcript)
+            existing_thread_art.metadata_json = json.dumps(email_meta)
+            db.commit()
+            db.refresh(existing_thread_art)
+            email_art = existing_thread_art
+        else:
+            email_art = EvidenceArtifact(
+                submission_id=submission.id,
+                client_id=submission.client_id,
+                broker_id=user.id,
+                artifact_type="email_thread",
+                file_path=email_file_path,
+                raw_text_or_transcript=json.dumps(email_transcript),
+                metadata_json=json.dumps(email_meta),
+            )
+            db.add(email_art)
+            db.commit()
+            db.refresh(email_art)
+
         created_artifact_ids.insert(0, email_art.id)
 
         email_row.submission_id = submission.id

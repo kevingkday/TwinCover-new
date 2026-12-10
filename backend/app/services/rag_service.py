@@ -149,10 +149,13 @@ class RagService:
         filename: str,
         raw_text: str,
         section_title: str = "Inbound Email Evidence",
+        thread_key: Optional[str] = None,
     ):
         """
         Index an EvidenceArtifact (such as an email_thread or attachment) into the client's
         isolated ChromaDB collection (`client_{client_id}`) using `nomic-embed-text`.
+        When `thread_key` is provided (consolidated email thread), supersedes any prior
+        RAG chunks for that thread so long email chains never duplicate tokens in ChromaDB.
         """
         text = (raw_text or "").strip()
         if not text:
@@ -162,16 +165,26 @@ class RagService:
         if not chunks:
             return
 
-        ids = [f"art{artifact_id}_c{idx}" for idx in range(len(chunks))]
+        # Purge superseded chunks for this thread or artifact before upserting latest content
+        try:
+            if thread_key:
+                collection.delete(where={"thread_key": str(thread_key)})
+            collection.delete(where={"artifact_id": int(artifact_id)})
+        except Exception as del_exc:
+            logger.debug(f"ChromaDB pre-upsert cleanup skipped for art_{artifact_id}: {del_exc}")
+
+        id_prefix = f"thread_{thread_key}" if thread_key else f"art{artifact_id}"
+        ids = [f"{id_prefix}_c{idx}" for idx in range(len(chunks))]
         documents = [c["text"] for c in chunks]
         metadatas = [
             {
                 "policy_id": 0,
-                "artifact_id": artifact_id,
-                "client_id": client_id,
+                "artifact_id": int(artifact_id),
+                "client_id": int(client_id),
                 "filename": filename,
                 "section_title": section_title,
                 "chunk_index": idx,
+                **({"thread_key": str(thread_key)} if thread_key else {}),
             }
             for idx in range(len(chunks))
         ]
@@ -186,7 +199,10 @@ class RagService:
         else:
             collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
 
-        logger.info(f"Indexed {len(chunks)} evidence chunks into client_{client_id} for artifact art_{artifact_id}")
+        logger.info(
+            f"Indexed {len(chunks)} evidence chunks into client_{client_id} "
+            f"for {'thread_' + str(thread_key) if thread_key else 'art_' + str(artifact_id)}"
+        )
 
     async def query(self, client_id: int, query_text: str, top_k: int = 4) -> Dict[str, Any]:
         """

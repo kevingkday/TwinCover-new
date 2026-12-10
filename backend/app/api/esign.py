@@ -43,6 +43,7 @@ from app.schemas.schemas import (
     SignatureRequestUpdate,
 )
 from app.services.job_queue import job_queue
+from app.services.notification_service import notification_service
 from app.services.pdf_esign_service import pdf_esign_service
 
 logger = logging.getLogger(__name__)
@@ -86,11 +87,11 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
         "sign_path": f"/sign/{req.token}",
         "signed_artifact_id": req.signed_artifact_id,
         "signed_sha256": req.signed_sha256,
-        "viewed_at": req.viewed_at,
-        "signed_at": req.signed_at,
-        "expires_at": req.expires_at,
-        "created_at": req.created_at,
-        "updated_at": req.updated_at,
+        "viewed_at": _ensure_utc(req.viewed_at),
+        "signed_at": _ensure_utc(req.signed_at),
+        "expires_at": _ensure_utc(req.expires_at),
+        "created_at": _ensure_utc(req.created_at),
+        "updated_at": _ensure_utc(req.updated_at),
     }
 
 
@@ -112,6 +113,43 @@ def _serialize_template(tmpl: CarrierFormTemplate) -> Dict[str, Any]:
         "created_at": tmpl.created_at,
         "updated_at": tmpl.updated_at,
     }
+
+
+# ==============================================================================
+# Broker Signature Email Notifications (`/api/esign/notifications/*`)
+# ==============================================================================
+
+@router.get("/notifications/status")
+def get_notification_status(
+    current_user: User = Depends(get_current_user),
+):
+    """Return whether outbound broker email notifications (Resend or SMTP) are configured."""
+    info = notification_service.get_transport_status()
+    info["broker_email"] = current_user.email
+    return info
+
+
+@router.post("/notifications/test")
+def send_test_notification(
+    current_user: User = Depends(get_current_user),
+):
+    """Send a test notification email to the signed-in broker to verify Resend/SMTP settings."""
+    result = notification_service.send_email(
+        to_email=current_user.email,
+        subject="TwinCover — Broker Email Notifications Active",
+        text_body=(
+            f"Hi {current_user.full_name or 'there'},\n\n"
+            f"Your TwinCover broker email notifications are working. "
+            f"Whenever a client electronically signs a Renewal Application or Statement of Values, "
+            f"you will automatically receive an alert here with the sealed PDF attached.\n"
+        ),
+    )
+    if not result.get("sent"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=result.get("reason") or "Failed to send test notification.",
+        )
+    return {"status": "sent", "to": current_user.email, **result}
 
 
 # ==============================================================================
@@ -1203,6 +1241,25 @@ async def submit_public_signature(
     )
     session_factory = sessionmaker(autocommit=False, autoflush=False, bind=db.get_bind())
     background_tasks.add_task(job_queue.execute_job, job.id, session_factory)
+
+    # Notify broker automatically by email with the sealed signed PDF attached
+    broker_obj = db.query(User).filter(User.id == req.broker_id).first()
+    client_obj_notify = db.query(Client).filter(Client.id == req.client_id).first()
+    if broker_obj and broker_obj.email:
+        background_tasks.add_task(
+            notification_service.notify_broker_document_signed,
+            broker_email=broker_obj.email,
+            broker_name=broker_obj.full_name or "",
+            document_title=req.title,
+            client_name=client_obj_notify.name if client_obj_notify else "Commercial Account",
+            signer_name=req.signer_name or "Client Signer",
+            signer_position=req.signer_position,
+            signer_email=req.signer_email,
+            signed_at_iso=now_utc.isoformat(),
+            signed_sha256=final_sha256,
+            signed_pdf_path=signed_path,
+            signed_pdf_filename=signed_filename,
+        )
 
     return {
         "status": "signed",

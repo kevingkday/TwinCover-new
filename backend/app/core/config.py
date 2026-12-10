@@ -54,6 +54,18 @@ class Settings(BaseSettings):
     SIGNUDOC_API_KEY: Optional[str] = None
     SIGNUDOC_WEBHOOK_SECRET: Optional[str] = None
 
+    # Outbound Broker Email Notifications (e.g., when a client signs a Renewal / SOV PDF)
+    PUBLIC_APP_URL: str = "https://twincover.com"
+    NOTIFY_BROKER_ON_SIGN: bool = True
+    NOTIFICATION_FROM_EMAIL: Optional[str] = None
+    SENDGRID_API_KEY: Optional[str] = None
+    RESEND_API_KEY: Optional[str] = None
+    SMTP_HOST: Optional[str] = None
+    SMTP_PORT: int = 587
+    SMTP_USERNAME: Optional[str] = None
+    SMTP_PASSWORD: Optional[str] = None
+    SMTP_USE_TLS: bool = True
+
     # CORS
     CORS_ORIGINS: List[str] = [
         "http://localhost:5173",
