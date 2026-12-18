@@ -24,7 +24,41 @@ export const intakeApi = {
       method: 'POST',
     });
   },
+
+  async draftReplyForEmail(emailId, payload = {}) {
+    return apiRequest(`/intake/${emailId}/draft-reply`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async draftReplyForArtifact(artifactId, payload = {}) {
+    return apiRequest(`/intake/artifacts/${artifactId}/draft-reply`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 };
+
+export function buildGmailComposeUrl({ to = '', cc = '', subject = '', body = '' }) {
+  const params = new URLSearchParams();
+  params.set('view', 'cm');
+  params.set('fs', '1');
+  if (to) params.set('to', to);
+  if (cc) params.set('cc', cc);
+  if (subject) params.set('su', subject);
+  if (body) params.set('body', body);
+  return `https://mail.google.com/mail/?${params.toString()}`;
+}
+
+export function buildMailtoUrl({ to = '', cc = '', subject = '', body = '' }) {
+  const parts = [];
+  if (cc) parts.push(`cc=${encodeURIComponent(cc)}`);
+  if (subject) parts.push(`subject=${encodeURIComponent(subject)}`);
+  if (body) parts.push(`body=${encodeURIComponent(body)}`);
+  const query = parts.length ? `?${parts.join('&')}` : '';
+  return `mailto:${encodeURIComponent(to || '')}${query}`;
+}
 
 export function downloadIntakeVCard(intakeEmail) {
   if (!intakeEmail) return;

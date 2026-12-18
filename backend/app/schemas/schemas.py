@@ -650,6 +650,22 @@ class IntakeCreateSubmissionRequest(BaseModel):
     run_sync: bool = False
 
 
+class DraftEmailReplyRequest(BaseModel):
+    instruction: Optional[str] = None
+    tone: str = "professional"  # "professional" | "concise" | "warm"
+    recipient_override: Optional[str] = None
+
+
+class DraftEmailReplyResponse(BaseModel):
+    to_address: str = ""
+    to_name: Optional[str] = None
+    cc_address: Optional[str] = None
+    subject: str
+    body: str
+    grounded_sources: List[str] = []
+    model_used: str = "local"
+
+
 # ==========================================
 # Native Sovereign Renewal Fill & Sign Schemas
 # ==========================================

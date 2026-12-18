@@ -44,6 +44,7 @@ import { lettersApi } from '../api/lettersApi';
 import { offlineCaptureQueue } from '../utils/offlineCaptureQueue';
 import GuidedWalkthrough from '../components/GuidedWalkthrough';
 import RenewalSignPanel from '../components/RenewalSignPanel';
+import DraftReplyModal from '../components/DraftReplyModal';
 
 function parseServerDate(val) {
   if (!val) return null;
@@ -301,6 +302,7 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
   const [expandedEmailArtifacts, setExpandedEmailArtifacts] = useState({});
   const [expandedVaultText, setExpandedVaultText] = useState({});
   const [expandedEmailUwUpdates, setExpandedEmailUwUpdates] = useState({});
+  const [draftReplyTarget, setDraftReplyTarget] = useState(null);
   const [vaultFilter, setVaultFilter] = useState('all'); // 'all' | 'email' | 'pdf' | 'media'
   const [newSubFromEmailId, setNewSubFromEmailId] = useState(null);
   const [newSubFromEmailForm, setNewSubFromEmailForm] = useState({
@@ -2627,6 +2629,24 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                                   </div>
 
                                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                                    {art.artifact_type === 'email_thread' && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setDraftReplyTarget({
+                                            type: 'artifact',
+                                            id: art.id,
+                                            subject: meta.subject || raw.subject || meta.original_filename || 'Email Thread',
+                                          })
+                                        }
+                                        className="btn btn-primary btn-sm"
+                                        style={{ padding: '3px 9px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                        title="Draft a contextual AI reply grounded in this thread and deal RAG"
+                                      >
+                                        <Sparkles size={11} />
+                                        <span>Draft Reply</span>
+                                      </button>
+                                    )}
                                     {art.artifact_type !== 'email_thread' && segments.length > 0 && (
                                       <button
                                         type="button"
@@ -4093,6 +4113,23 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                           <button
                             type="button"
                             disabled={isBusy}
+                            onClick={() =>
+                              setDraftReplyTarget({
+                                type: 'email',
+                                id: em.id,
+                                subject: em.subject || '(No Subject)',
+                              })
+                            }
+                            className="btn btn-secondary btn-sm"
+                            style={{ fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '4px', color: '#1D4ED8', borderColor: '#BFDBFE' }}
+                          >
+                            <Sparkles size={12} />
+                            <span>Draft Reply</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
                             onClick={() => handleArchiveInboundEmail(em)}
                             className="btn btn-ghost btn-sm"
                             style={{ fontSize: '12px', color: '#64748B' }}
@@ -4414,17 +4451,36 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                           )}
                         </div>
 
-                        {em.submission_id && (
+                        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                           <button
                             type="button"
-                            onClick={() => handleJumpToEmailDeal(em.submission_id)}
-                            className="btn btn-secondary btn-sm"
-                            style={{ fontSize: '11.5px', padding: '4px 10px', color: '#2563EB', borderColor: '#BFDBFE' }}
+                            onClick={() =>
+                              setDraftReplyTarget({
+                                type: 'email',
+                                id: em.id,
+                                subject: em.subject || '(No Subject)',
+                              })
+                            }
+                            className="btn btn-primary btn-sm"
+                            style={{ fontSize: '11.5px', padding: '4px 10px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                            title="Draft an AI reply grounded in this email thread and deal RAG"
                           >
-                            <span>Open Evidence Vault</span>
-                            <ExternalLink size={12} />
+                            <Sparkles size={12} />
+                            <span>Draft Reply</span>
                           </button>
-                        )}
+
+                          {em.submission_id && (
+                            <button
+                              type="button"
+                              onClick={() => handleJumpToEmailDeal(em.submission_id)}
+                              className="btn btn-secondary btn-sm"
+                              style={{ fontSize: '11.5px', padding: '4px 10px', color: '#2563EB', borderColor: '#BFDBFE' }}
+                            >
+                              <span>Open Evidence Vault</span>
+                              <ExternalLink size={12} />
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -4433,6 +4489,13 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
             </div>
           </div>
         </div>
+      )}
+
+      {draftReplyTarget && (
+        <DraftReplyModal
+          target={draftReplyTarget}
+          onClose={() => setDraftReplyTarget(null)}
+        />
       )}
     </div>
   );

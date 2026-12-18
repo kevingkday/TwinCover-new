@@ -484,3 +484,70 @@ def test_email_thread_consolidation_and_attachment_dedup(client: TestClient):
         db.close()
 
 
+def test_draft_contextual_email_reply_endpoints(client: TestClient):
+    """Verify contextual AI reply drafting for both InboundEmail and consolidated email_thread artifacts."""
+    user, headers, _client_obj, sub = _register_broker_and_deal(client, "draftreply")
+    secret_headers = {"X-TwinCover-Intake-Secret": settings.INTAKE_WEBHOOK_SECRET}
+
+    wh = client.post(
+        "/api/intake/webhook",
+        json={
+            "intake_alias": user["intake_alias"],
+            "deal_submission_id": sub["id"],
+            "message_id": "<draft-reply-1@insured.ca>",
+            "from_address": "drsahih@marjandavinci.com",
+            "from_name": "Vahid Sahih",
+            "to_addresses": [sub["deal_intake_email"]],
+            "subject": "Equipment List Confirmation",
+            "body_text": "Regarding those older machines, they are not part of Marjan DaVinci.",
+            "attachments": [],
+        },
+        headers=secret_headers,
+    )
+    assert wh.status_code == 200
+    email_id = wh.json()["email"]["id"]
+
+    # 1. Draft reply from Intake Inbox email_id
+    r1 = client.post(
+        f"/api/intake/{email_id}/draft-reply",
+        json={"instruction": "Confirm $198,000 total and thank Vahid", "tone": "concise"},
+        headers=headers,
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["to_address"] == "drsahih@marjandavinci.com"
+    assert d1["cc_address"] == sub["deal_intake_email"]
+    assert d1["subject"] == "Re: Equipment List Confirmation"
+    assert len(d1["body"]) > 10
+    assert len(d1["grounded_sources"]) >= 1
+
+    # 2. Draft reply from consolidated Evidence Vault email_thread artifact
+    db = TestingSessionLocal()
+    try:
+        art = (
+            db.query(EvidenceArtifact)
+            .filter(
+                EvidenceArtifact.submission_id == sub["id"],
+                EvidenceArtifact.artifact_type == "email_thread",
+            )
+            .first()
+        )
+        assert art is not None
+        art_id = art.id
+    finally:
+        db.close()
+
+    r2 = client.post(
+        f"/api/intake/artifacts/{art_id}/draft-reply",
+        json={"tone": "professional"},
+        headers=headers,
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["to_address"] == "drsahih@marjandavinci.com"
+    assert d2["cc_address"] == sub["deal_intake_email"]
+    assert d2["subject"] == "Re: Equipment List Confirmation"
+    assert len(d2["body"]) > 10
+
+
+
