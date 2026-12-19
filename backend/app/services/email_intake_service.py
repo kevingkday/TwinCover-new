@@ -186,35 +186,101 @@ def extract_candidate_senders(
     producer_email: str,
 ) -> List[str]:
     """
-    Collect candidate external emails from `from_address`, forwarded headers inside `body_text`,
-    and non-intake `to`/`cc` addresses (for BCC workflows where producer is the sender).
+    Collect candidate external emails from `from_address`, forwarded headers (`From`/`To`/`Cc`)
+    and reply attributions inside `body_text`, and non-intake `to`/`cc` addresses.
     """
     candidates: List[str] = []
     producer_lower = (producer_email or "").strip().lower()
+    producer_domain = extract_domain(producer_lower)
     intake_domain = settings.INTAKE_EMAIL_DOMAIN.lower()
 
     def _add(addr: str):
-        e = (addr or "").strip().lower()
+        e = (addr or "").strip().lower().strip("<>.,;:'\"")
         if not e or "@" not in e:
             return
+        dom = extract_domain(e)
         if e == producer_lower or e.endswith(f"@{intake_domain}"):
+            return
+        if producer_domain and producer_domain not in GENERIC_EMAIL_DOMAINS and dom == producer_domain:
             return
         if e not in candidates:
             candidates.append(e)
 
     _add(from_address)
 
-    # Check forwarded headers inside body (e.g. "From: Jane Doe <jane@acme.com>")
-    for match in re.finditer(r"(?im)^\s*(?:From|Sender|Reply-To)\s*:\s*(.+)$", body_text or ""):
+    # Unfold soft line wraps around angle-bracketed emails (common in Gmail plain-text forwards)
+    unfolded_body = re.sub(r"<\s*\r?\n\s*", "<", body_text or "")
+    unfolded_body = re.sub(r"\s*\r?\n\s*>", ">", unfolded_body)
+
+    # 1. Forwarded headers inside body (From / Sender / Reply-To / To / Cc)
+    for match in re.finditer(r"(?im)^\s*(?:From|Sender|Reply-To|To|Cc)\s*:\s*(.+)$", unfolded_body):
         for found_email in EMAIL_REGEX.findall(match.group(1)):
             _add(found_email)
 
-    # Check To / CC recipients (critical for BCC workflows where producer sends to client + BCCs intake)
+    # 2. Envelope To / CC recipients (critical for BCC workflows where producer sends to client + BCCs intake)
     for addr in list(to_addresses or []) + list(cc_addresses or []):
         for found_email in EMAIL_REGEX.findall(addr):
             _add(found_email)
 
+    # 3. Quoted reply attribution lines & signature email addresses anywhere in body
+    for found_email in EMAIL_REGEX.findall(unfolded_body):
+        _add(found_email)
+
     return candidates
+
+
+def _extract_name_for_email(
+    target_email: str,
+    body_text: str,
+    fallback_from_email: str,
+    fallback_from_name: Optional[str],
+) -> Optional[str]:
+    """Extract the display name paired with `target_email` in forwarded headers or reply quotes."""
+    if not target_email:
+        return None
+    target_low = target_email.strip().lower()
+    if target_low == (fallback_from_email or "").strip().lower() and fallback_from_name:
+        return fallback_from_name.strip()
+
+    unfolded = re.sub(r"<\s*\r?\n\s*", "<", body_text or "")
+    unfolded = re.sub(r"\s*\r?\n\s*>", ">", unfolded)
+    escaped = re.escape(target_low)
+
+    # Match "Aidan Northcott <aidan.northcott@terrasense.ca>" on header or quote lines
+    m = re.search(
+        rf"(?:(?:From|To|Cc|Sender|Reply-To)\s*:\s*|at\s+\d{{1,2}}:\d{{2}}\s*(?:AM|PM)\s+)?([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){{0,3}})\s*<{escaped}>",
+        unfolded,
+        re.I,
+    )
+    if m:
+        name = m.group(1).strip(" \"',")
+        if name and not re.match(r"^(?:From|To|Cc|Date|Subject|On|At|Sent)$", name, re.I):
+            return name
+    return None
+
+
+def _extract_company_from_domain_in_body(domain: str, body_text: str) -> Optional[str]:
+    """If the domain stem appears with proper branding or legal suffix in body (e.g. 'TerraSense Inc.'), use it."""
+    if not domain or domain in GENERIC_EMAIL_DOMAINS:
+        return None
+    stem = domain.split(".")[0].replace("-", " ").replace("_", " ").strip()
+    if len(stem) < 3:
+        return None
+    # Look for exact branded casing + optional legal suffix in body
+    m = re.search(
+        rf"\b({re.escape(stem)}(?:\s+[A-Z][A-Za-z0-9&'\-]+){{0,3}}\s+(?:Inc\.?|Ltd\.?|Limited|LLC|Corp\.?|Corporation|LLP|LP))\b",
+        body_text or "",
+        re.I,
+    )
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(rf"\b({re.escape(stem)})\b", body_text or "", re.I)
+    if m2:
+        raw_match = m2.group(1)
+        # Keep mixed-case branding like "TerraSense" if not all-lowercase
+        if any(ch.isupper() for ch in raw_match):
+            return raw_match
+    return " ".join(w.capitalize() for w in stem.split())
 
 
 def infer_prospect_info(email_row: InboundEmail) -> Tuple[str, str, Optional[str]]:
@@ -222,27 +288,33 @@ def infer_prospect_info(email_row: InboundEmail) -> Tuple[str, str, Optional[str
     to_addrs = json.loads(email_row.to_addresses_json or "[]")
     cc_addrs = json.loads(email_row.cc_addresses_json or "[]")
     producer_email = email_row.user.email if email_row.user else ""
+    body_text = email_row.body_text or ""
+
     candidates = extract_candidate_senders(
         email_row.from_address,
-        email_row.body_text or "",
+        body_text,
         to_addrs,
         cc_addrs,
         producer_email,
     )
-    contact_email = candidates[0] if candidates else email_row.from_address
-    contact_name = email_row.from_name or None
+    contact_email = candidates[0] if candidates else ""
+    contact_name = _extract_name_for_email(
+        contact_email,
+        body_text,
+        email_row.from_address,
+        email_row.from_name,
+    )
     domain = extract_domain(contact_email)
 
     subject_company = _extract_company_from_subject(email_row.subject)
     if subject_company:
         company_name = subject_company
     elif domain and domain not in GENERIC_EMAIL_DOMAINS:
-        base = domain.split(".")[0].replace("-", " ").replace("_", " ").strip()
-        company_name = " ".join(w.capitalize() for w in base.split()) or "New Commercial Prospect"
+        company_name = _extract_company_from_domain_in_body(domain, body_text) or "New Commercial Prospect"
     elif contact_name:
         company_name = contact_name
     else:
-        subj = re.sub(r"^(re|fwd|fw)\s*:\s*", "", email_row.subject or "", flags=re.I).strip()
+        subj = re.sub(r"^(?:(?:re|fwd|fw)\s*:\s*)+", "", email_row.subject or "", flags=re.I).strip()
         company_name = subj[:60] if subj else "New Commercial Prospect"
 
     return company_name, contact_email, contact_name

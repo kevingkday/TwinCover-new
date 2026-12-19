@@ -550,4 +550,43 @@ def test_draft_contextual_email_reply_endpoints(client: TestClient):
     assert len(d2["body"]) > 10
 
 
+def test_forwarded_broker_reply_infers_external_prospect(client: TestClient):
+    """When a broker forwards their own reply to a prospect, infer the prospect (not the broker!)."""
+    user, headers, _client_obj, _sub = _register_broker_and_deal(client, "fwdpros")
+    secret_headers = {"X-TwinCover-Intake-Secret": settings.INTAKE_WEBHOOK_SECRET}
+
+    body = (
+        "---------- Forwarded message ---------\n"
+        f"From: Producer fwdpros <{user['email']}>\n"
+        "Date: Fri, Dec 18, 2026 at 6:48 PM\n"
+        "Subject: Re: $8.6M in federal funding\n"
+        "To: Aidan Northcott <aidan.northcott@terrasense.ca>\n\n"
+        "Hi Aidan,\nAny time Monday works.\n\n"
+        "On Fri, Dec 18, 2026 at 2:11 PM Aidan Northcott <\n"
+        "aidan.northcott@terrasense.ca> wrote:\n"
+        "> Thanks for reaching out. We are working through our renewal.\n"
+    )
+    wh = client.post(
+        "/api/intake/webhook",
+        json={
+            "intake_alias": user["intake_alias"],
+            "message_id": "<fwd-prospect-1@broker.ca>",
+            "from_address": user["email"],
+            "from_name": "Producer fwdpros",
+            "to_addresses": [user["intake_email"]],
+            "subject": "Fwd: $8.6M in federal funding",
+            "body_text": body,
+            "attachments": [],
+        },
+        headers=secret_headers,
+    )
+    assert wh.status_code == 200
+    em = wh.json()["email"]
+    assert em["match_status"] == "needs_review"
+    assert em["inferred_client_name"] == "Terrasense"
+    assert em["inferred_contact_email"] == "aidan.northcott@terrasense.ca"
+    assert em["inferred_contact_name"] == "Aidan Northcott"
+
+
+
 
