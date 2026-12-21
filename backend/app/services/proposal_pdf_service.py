@@ -200,6 +200,7 @@ async def extract_proposal_data_from_quote(
     client_address: Optional[str] = None,
     brokerage_fee: float = 0.0,
     custom_instructions: Optional[str] = None,
+    quote_filename: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Extract a carrier-agnostic, E&O-verified structured Proposal Summary from ANY carrier's
@@ -244,8 +245,8 @@ async def extract_proposal_data_from_quote(
         '  "recommended_coverages": ["<optional coverage gaps worth flagging to the insured based strictly on what is missing/excluded in this quote, e.g. General Business Interruption if only Equipment Breakdown BI exists, or Cyber if excluded>"]\n'
         "}\n"
         "CRITICAL E&O ACCURACY RULES (ZERO TOLERANCE FOR ERRORS):\n"
-        "1. POLICY TERM & DATES: Carefully distinguish the upcoming renewal effective/expiry dates from prior policy dates or today's date. If a Quotation Date or Effective Date is given (e.g. Jan 11, 2027), verify the 12-month policy term matches the quote.\n"
-        "2. QUOTE / POLICY NUMBER: Extract the actual policy/quote code (e.g. CS630092), NEVER put a date in `quote_reference`.\n"
+        "1. POLICY TERM & DATES: Carefully distinguish the upcoming renewal effective/expiry dates from prior policy dates or today's date. If the quote specifies a Quotation Date that represents the renewal date (e.g. Monday, January 11, 2027) and no separate effective date is printed, use that date as `effective_date` and +1 year as `expiry_date`.\n"
+        "2. QUOTE / POLICY NUMBER: Extract the actual policy/quote code from the quote text or source filename (e.g. CS630092), NEVER put a date in `quote_reference`.\n"
         "3. NEVER MISLABEL EQUIPMENT BREAKDOWN AS GENERAL BUSINESS INTERRUPTION: If a section is Equipment Breakdown / Boiler & Machinery (e.g. BOILER.1), title it 'EQUIPMENT BREAKDOWN COVERAGE' (never 'BUSINESS INTERRUPTION COVERAGE'). Clearly note that any BI/Extra Expense inside Equipment Breakdown applies ONLY to equipment breakdown losses, include Spoilage with its own deductible (e.g. 10% / $2,500 min), and apply the actual Equipment Breakdown deductible (e.g. $1,000) to Direct Damage.\n"
         "4. PROPERTY ENDORSEMENTS & CATASTROPHE DEDUCTIBLES: Never omit Earthquake, Flood, Sewer Back-Up, Water Escape / Water Damage deductibles, or Enhanced Property Extension endorsements (and any Extra Expense sub-limit). Preserve exact valuation nuances (e.g. RC for 2022+ models if declared at RC, otherwise ACV / 90% co-insurance).\n"
         "5. PREMIUM COLUMN ACCURACY: NEVER repeat a package premium (such as a Crime package premium) on every sub-line — put the package premium on the first/header line (or a single package row) and 'Included' on all included sub-lines. NEVER copy a dollar limit (like $500,000) into the premium column as a phantom premium (like $500).\n"
@@ -262,6 +263,7 @@ async def extract_proposal_data_from_quote(
     user_prompt = (
         f"ACCOUNT HINT: Named Insured = {client_name or 'Extract from quote'}"
         + (f" | Address = {client_address}" if client_address else "")
+        + (f" | Source Quote Filename = {quote_filename}" if quote_filename else "")
         + f"{extra_note}\n\nCOMPLETE CARRIER QUOTE TEXT:\n{focused_text}\n\nReturn the verified JSON now:"
     )
 

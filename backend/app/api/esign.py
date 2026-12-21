@@ -571,6 +571,7 @@ async def generate_proposal_from_quote_artifact(
         client_address=getattr(client_obj, "address", None) if client_obj else None,
         brokerage_fee=payload.brokerage_fee or 0.0,
         custom_instructions=payload.custom_instructions,
+        quote_filename=quote_filename,
     )
 
     agency_name = (current_user.agency_name or "").strip()
