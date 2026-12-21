@@ -69,11 +69,41 @@ export const esignApi = {
     });
   },
 
-  async generateProposalFromQuote(submissionId, payload) {
-    return apiRequest(`/esign/submissions/${submissionId}/generate-proposal`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+  async generateProposalFromQuote(submissionId, payload, { onProgress } = {}) {
+    // Use async background job + polling so 100+ page quotes with GPT-6.3 Astra
+    // never hit Cloudflare's 100-second HTTP proxy timeout (524 / Failed to fetch).
+    let job;
+    try {
+      job = await apiRequest(`/esign/submissions/${submissionId}/generate-proposal-async`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      // Backwards-compatible fallback if an older backend hasn't restarted yet
+      if (String(err?.message || '').toLowerCase().includes('not found')) {
+        return apiRequest(`/esign/submissions/${submissionId}/generate-proposal`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      }
+      throw err;
+    }
+
+    const startedAt = Date.now();
+    const maxWaitMs = 5 * 60 * 1000; // 5 minutes ceiling
+    while (Date.now() - startedAt < maxWaitMs) {
+      await new Promise((r) => setTimeout(r, 2500));
+      const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+      if (onProgress) onProgress(elapsedSec);
+      const statusRes = await apiRequest(`/esign/proposal-jobs/${encodeURIComponent(job.job_id)}`);
+      if (statusRes.status === 'completed' && statusRes.request) {
+        return statusRes.request;
+      }
+      if (statusRes.status === 'failed') {
+        throw new Error(statusRes.error || 'Proposal generation failed.');
+      }
+    }
+    throw new Error('Proposal generation timed out after 5 minutes. Check Carrier Forms on This Deal below.');
   },
 
   async fetchBlankPdfArrayBuffer(requestId) {

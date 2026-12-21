@@ -105,6 +105,7 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
   const [proposalCustomNotes, setProposalCustomNotes] = useState('');
   const [proposalReviewOnly, setProposalReviewOnly] = useState(true);
   const [generatingProposal, setGeneratingProposal] = useState(false);
+  const [proposalElapsedSec, setProposalElapsedSec] = useState(0);
 
   useEffect(() => {
     if (pdfVaultArtifacts.length === 0) {
@@ -128,17 +129,22 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
       return;
     }
     setGeneratingProposal(true);
+    setProposalElapsedSec(0);
     setError(null);
     setSuccessMsg(null);
     try {
       const feeNum = parseFloat(String(proposalBrokerageFee || '0').replace(/[^0-9.]/g, '')) || 0;
-      const created = await esignApi.generateProposalFromQuote(submission.id, {
-        quote_artifact_id: Number(selectedQuoteArtifactId),
-        brokerage_fee: feeNum,
-        custom_instructions: proposalCustomNotes.trim() || null,
-        review_only: proposalReviewOnly,
-        mode: proposalReviewOnly ? 'review_draft' : 'bind_ready',
-      });
+      const created = await esignApi.generateProposalFromQuote(
+        submission.id,
+        {
+          quote_artifact_id: Number(selectedQuoteArtifactId),
+          brokerage_fee: feeNum,
+          custom_instructions: proposalCustomNotes.trim() || null,
+          review_only: proposalReviewOnly,
+          mode: proposalReviewOnly ? 'review_draft' : 'bind_ready',
+        },
+        { onProgress: (sec) => setProposalElapsedSec(sec) }
+      );
       await loadTemplatesAndRequests();
       syncSelectedRequest(created);
       setEditorMode('pdf');
@@ -733,7 +739,11 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '7px 14px', whiteSpace: 'nowrap' }}
               >
                 <Sparkles size={14} />
-                <span>{generatingProposal ? 'Extracting & Building PDF...' : 'Generate Proposal PDF'}</span>
+                <span>
+                  {generatingProposal
+                    ? `Extracting & Building PDF${proposalElapsedSec > 0 ? ` (${proposalElapsedSec}s)` : ''}...`
+                    : 'Generate Proposal PDF'}
+                </span>
               </button>
             </div>
           )}

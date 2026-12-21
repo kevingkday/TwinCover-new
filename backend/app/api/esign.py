@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -24,7 +25,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.security import get_current_user
 from app.models.entities import (
     CarrierFormTemplate,
@@ -501,6 +502,109 @@ async def create_signature_request(
     db.refresh(req)
 
     return _serialize_request(req, db)
+
+
+_PROPOSAL_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _prune_proposal_jobs() -> None:
+    if len(_PROPOSAL_JOBS) > 100:
+        oldest_keys = list(_PROPOSAL_JOBS.keys())[:-100]
+        for k in oldest_keys:
+            _PROPOSAL_JOBS.pop(k, None)
+
+
+@router.post(
+    "/submissions/{submission_id}/generate-proposal-async",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def start_generate_proposal_job(
+    submission_id: int,
+    payload: GenerateProposalFromQuoteRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """
+    Launch Proposed Summary of Coverage generation asynchronously in the background
+    so long-running LLM reasoning on 100+ page quotes never hits Cloudflare's 100s
+    HTTP proxy timeout (524). Poll `GET /api/esign/proposal-jobs/{job_id}` until done.
+    """
+    sub = (
+        db.query(Submission)
+        .filter(Submission.id == submission_id, Submission.broker_id == current_user.id)
+        .first()
+    )
+    if not sub:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found.")
+
+    art = (
+        db.query(EvidenceArtifact)
+        .filter(
+            EvidenceArtifact.id == payload.quote_artifact_id,
+            EvidenceArtifact.submission_id == sub.id,
+            EvidenceArtifact.broker_id == current_user.id,
+        )
+        .first()
+    )
+    if not art:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selected quote document not found on this deal.")
+
+    _prune_proposal_jobs()
+    job_id = f"prop_{uuid.uuid4().hex[:14]}"
+    broker_id = current_user.id
+    _PROPOSAL_JOBS[job_id] = {
+        "job_id": job_id,
+        "broker_id": broker_id,
+        "submission_id": submission_id,
+        "status": "running",
+        "request": None,
+        "error": None,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    async def _runner() -> None:
+        bg_db = SessionLocal()
+        try:
+            bg_user = bg_db.query(User).filter(User.id == broker_id).first()
+            if not bg_user:
+                raise RuntimeError("Broker account not found.")
+            result = await generate_proposal_from_quote_artifact(
+                submission_id=submission_id,
+                payload=payload,
+                db=bg_db,
+                current_user=bg_user,
+            )
+            _PROPOSAL_JOBS[job_id]["status"] = "completed"
+            _PROPOSAL_JOBS[job_id]["request"] = result
+        except HTTPException as he:
+            _PROPOSAL_JOBS[job_id]["status"] = "failed"
+            _PROPOSAL_JOBS[job_id]["error"] = str(he.detail)
+        except Exception as exc:
+            logger.exception("Async proposal job %s failed", job_id)
+            _PROPOSAL_JOBS[job_id]["status"] = "failed"
+            _PROPOSAL_JOBS[job_id]["error"] = str(exc) or "Proposal generation failed."
+        finally:
+            bg_db.close()
+
+    asyncio.create_task(_runner())
+    return {"job_id": job_id, "status": "running"}
+
+
+@router.get("/proposal-jobs/{job_id}")
+def get_generate_proposal_job_status(
+    job_id: str,
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Poll status of an async Proposed Summary of Coverage generation job."""
+    job = _PROPOSAL_JOBS.get(job_id)
+    if not job or job.get("broker_id") != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Proposal job not found.")
+    return {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "request": job["request"],
+        "error": job["error"],
+    }
 
 
 @router.post(
