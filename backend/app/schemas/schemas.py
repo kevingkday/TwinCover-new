@@ -884,3 +884,4 @@ class GenerateProposalFromQuoteRequest(BaseModel):
     brokerage_fee: float = 0.0
     custom_instructions: Optional[str] = None
     title: Optional[str] = None
+    review_only: bool = False

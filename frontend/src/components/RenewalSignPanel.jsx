@@ -102,6 +102,7 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
   const [selectedQuoteArtifactId, setSelectedQuoteArtifactId] = useState('');
   const [proposalBrokerageFee, setProposalBrokerageFee] = useState('');
   const [proposalCustomNotes, setProposalCustomNotes] = useState('');
+  const [proposalReviewOnly, setProposalReviewOnly] = useState(true);
   const [generatingProposal, setGeneratingProposal] = useState(false);
 
   useEffect(() => {
@@ -134,6 +135,7 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
         quote_artifact_id: Number(selectedQuoteArtifactId),
         brokerage_fee: feeNum,
         custom_instructions: proposalCustomNotes.trim() || null,
+        review_only: proposalReviewOnly,
       });
       await loadTemplatesAndRequests();
       syncSelectedRequest(created);
@@ -729,6 +731,20 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                 <span>{generatingProposal ? 'Extracting & Building PDF...' : 'Generate Proposal PDF'}</span>
               </button>
             </div>
+          )}
+
+          {pdfVaultArtifacts.length > 0 && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: '#1E3A8A', cursor: 'pointer', alignSelf: 'flex-start' }}>
+              <input
+                type="checkbox"
+                checked={proposalReviewOnly}
+                onChange={(e) => setProposalReviewOnly(e.target.checked)}
+                style={{ accentColor: '#2563EB' }}
+              />
+              <span>
+                <strong>Draft for Review Only</strong> (omit &ldquo;Instructions to Bind&rdquo; signature page until client confirms Cyber &amp; final values)
+              </span>
+            </label>
           )}
         </form>
       </div>

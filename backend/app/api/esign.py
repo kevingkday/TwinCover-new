@@ -583,12 +583,14 @@ async def generate_proposal_from_quote_artifact(
         broker_name=current_user.full_name or "Kevin Day",
         broker_email=current_user.email or "kevin@oceanfallsinsurance.com",
         quote_filename=quote_filename,
+        review_only=bool(payload.review_only),
     )
 
     esign_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{sub.id}", "esign")
     os.makedirs(esign_dir, exist_ok=True)
     safe_client = re.sub(r"[^a-zA-Z0-9._-]", "_", (client_obj.name if client_obj else "Client"))[:40]
-    out_filename = f"Proposed_Summary_of_Coverage_{safe_client}.pdf"
+    suffix = "_REVIEW_DRAFT" if payload.review_only else ""
+    out_filename = f"Proposed_Summary_of_Coverage_{safe_client}{suffix}.pdf"
     blank_path = os.path.join(esign_dir, f"proposal_{uuid.uuid4().hex[:10]}_{out_filename}")
     with open(blank_path, "wb") as f:
         f.write(proposal_pdf_bytes)

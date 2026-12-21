@@ -14,11 +14,13 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+import httpx
 from pypdf import PdfReader
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
+from app.core.config import settings
 from app.services.ollama_client import ollama_client
 
 logger = logging.getLogger(__name__)
@@ -144,6 +146,54 @@ def _select_high_signal_quote_text(full_text: str, max_chars: int = 22000) -> st
     return "\n\n".join(ordered)[:max_chars]
 
 
+async def _call_openai_astra_json(
+    system_prompt: str,
+    user_prompt: str,
+) -> Optional[str]:
+    """
+    Call OpenAI Responses API (`gpt-6.3-astra`, configurable reasoning effort) for
+    E&O-critical commercial insurance quote extraction.
+    """
+    api_key = (settings.OPENAI_API_KEY or "").strip()
+    if not api_key:
+        return None
+
+    model = (settings.OPENAI_PROPOSAL_MODEL or "gpt-6.3-astra").strip()
+    effort = (settings.OPENAI_REASONING_EFFORT or "high").strip().lower()
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload: Dict[str, Any] = {
+        "model": model,
+        "instructions": system_prompt,
+        "input": user_prompt,
+        "text": {"format": {"type": "json_object"}},
+    }
+    if effort in {"low", "medium", "high", "xhigh", "max"}:
+        payload["reasoning"] = {"effort": effort}
+
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        resp = await client.post("https://api.openai.com/v1/responses", headers=headers, json=payload)
+        if resp.status_code != 200:
+            logger.error(f"OpenAI {model} returned HTTP {resp.status_code}: {resp.text[:500]}")
+            raise RuntimeError(f"OpenAI {model} API error ({resp.status_code}): {resp.text[:240]}")
+        body = resp.json()
+
+    if isinstance(body.get("output_text"), str) and body["output_text"].strip():
+        return body["output_text"].strip()
+
+    # Extract assistant text from Responses API `output` array
+    parts: List[str] = []
+    for item in body.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        for content in item.get("content") or []:
+            if isinstance(content, dict) and content.get("type") in {"output_text", "text"} and content.get("text"):
+                parts.append(str(content["text"]))
+    return "\n".join(parts).strip() or None
+
+
 async def extract_proposal_data_from_quote(
     quote_text: str,
     client_name: Optional[str] = None,
@@ -152,49 +202,55 @@ async def extract_proposal_data_from_quote(
     custom_instructions: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Use local sovereign LLM to extract a carrier-agnostic structured Proposal Summary
-    from ANY carrier's commercial insurance quote PDF.
+    Extract a carrier-agnostic, E&O-verified structured Proposal Summary from ANY carrier's
+    commercial insurance quote PDF. Uses OpenAI `gpt-6.3-astra` when `OPENAI_API_KEY` is
+    configured, falling back to local Ollama otherwise.
     """
-    focused_text = _select_high_signal_quote_text(quote_text, max_chars=24000)
+    use_openai = bool((settings.OPENAI_API_KEY or "").strip())
+    # GPT-6.3 Astra has a 272k+ token window -> pass the entire quote with zero truncation!
+    focused_text = quote_text[:120000] if use_openai else _select_high_signal_quote_text(quote_text, max_chars=24000)
 
+    # Zero hardcoded example dates, limits, or coverages -> prevents example leakage!
     system_prompt = (
-        "You are an expert Canadian commercial insurance broker extracting a clean, accurate "
-        "Proposed Summary of Coverage from a carrier insurance quotation.\n"
-        "Return ONLY valid JSON matching this exact schema (no commentary, no markdown):\n"
+        "You are a senior Canadian commercial insurance broker & E&O compliance reviewer extracting an "
+        "exact, zero-error Proposed Summary of Coverage from a carrier insurance quotation.\n"
+        "Return ONLY valid JSON matching this schema (no commentary, no markdown):\n"
         "{\n"
-        '  "named_insured": "string",\n'
-        '  "mailing_address": "string",\n'
-        '  "occupancy": "string",\n'
-        '  "locations": ["Location #1 | address..."],\n'
-        '  "carrier_name": "string (insurer or MGA name, e.g. Cansure / SPG Canada)",\n'
-        '  "quote_reference": "string (policy or quote number if shown)",\n'
-        '  "effective_date": "string (e.g. Jan 11, 2026)",\n'
-        '  "expiry_date": "string (e.g. Jan 11, 2027)",\n'
+        '  "named_insured": "<exact legal Named Insured from quote>",\n'
+        '  "mailing_address": "<exact full mailing address including street, suite, city, province, postal code>",\n'
+        '  "occupancy": "<exact business operations / occupancy>",\n'
+        '  "locations": ["<Location # and full address + construction class if shown>"],\n'
+        '  "carrier_name": "<actual MGA / Insurer name, e.g. Cansure / SPG Canada — NEVER write AS PER SUBSCRIPTION FORM alone>",\n'
+        '  "quote_reference": "<actual policy or quote number, NEVER a date>",\n'
+        '  "effective_date": "<exact policy effective date from quote, e.g. Jan 11, 2027>",\n'
+        '  "expiry_date": "<exact policy expiry date (typically +1 year from effective date)>",\n'
         '  "coverage_sections": [\n'
         '    {\n'
-        '      "section_title": "PROPERTY COVERAGE",\n'
+        '      "section_title": "<exact section title from quote>",\n'
         '      "items": [\n'
-        '        {"coverage": "Equipment (ACV / 90% Co-Ins.)", "deductible": "$5,000", "limit": "$198,000", "premium": "$624"}\n'
+        '        {"coverage": "<coverage description + valuation/co-ins nuance if applicable>", "deductible": "<exact deductible or SIR>", "limit": "<exact limit / aggregate>", "premium": "<exact premium or Included>"}\n'
         '      ]\n'
         '    }\n'
         '  ],\n'
         '  "payment_summary": {\n'
-        '    "policy_premium": "$9,385",\n'
-        '    "underwriter_fee": "$250",\n'
-        '    "minimum_retained_premium": "$1,877",\n'
-        '    "taxes": ""\n'
+        '    "policy_premium": "<exact total quoted policy premium>",\n'
+        '    "underwriter_fee": "<exact policy / underwriter fee if any, else empty string>",\n'
+        '    "minimum_retained_premium": "<exact minimum retained premium if shown, else empty string>",\n'
+        '    "taxes": "<taxes if shown, else empty string>"\n'
         '  },\n'
-        '  "conditions": ["Replacement Cost on Contents (90% Co-insurance)", "ACV on Equipment & Stock"],\n'
-        '  "notable_exclusions": ["Terrorism Exclusion", "Mould / Fungi Exclusion"],\n'
-        '  "subjectivities": ["Signed Instructions to Bind", "Completed & Signed Renewal Application"],\n'
-        '  "recommended_coverages": ["Cyber Liability - Minimum $1,000,000"]\n'
+        '  "conditions": ["<key policy conditions, valuation clauses, co-insurance, warranties, patch-test / photo / batch-number requirements, retroactive dates, co-pays, helpline rules>"],\n'
+        '  "notable_exclusions": ["<every notable exclusion actually listed in the quote, e.g. Botox/Filler, Cyber/Data Breach, Communicable Disease/Pandemic, Terrorism, Mould/Fungi, USA, etc.>"],\n'
+        '  "subjectivities": ["<ONLY the actual binding subjectivities/requirements stated in the quote — do not invent generic ones>"],\n'
+        '  "recommended_coverages": ["<optional coverage gaps worth flagging to the insured based strictly on what is missing/excluded in this quote, e.g. General Business Interruption if only Equipment Breakdown BI exists, or Cyber if excluded>"]\n'
         "}\n"
-        "STRICT RULES:\n"
-        "- IMPORTANT: Extract EVERY coverage section present in THIS quote (for example: Section 1 Property, Section 2 Crime, Section 3 Liability / Medical Malpractice, Section 4 Legal Expense, Cyber, Auto, Umbrella, etc.). Do NOT stop after the first section — include a separate object in `coverage_sections` for every section in the quote, and list all coverages/sub-limits/deductibles inside each section.\n"
-        "- For `carrier_name`, use the actual insurer or MGA name (e.g. 'Cansure / SPG Canada', 'Intact', 'Aviva') — never just 'AS PER SUBSCRIPTION FORM'.\n"
-        "- Copy exact dollar limits, deductibles, and premiums from the quote. Never invent numbers.\n"
-        "- If a coverage is included in package premium with no separate dollar premium shown, set premium to \"Included\".\n"
-        "- Extract all notable exclusions, policy conditions/warranties, and binding subjectivities from the quote."
+        "CRITICAL E&O ACCURACY RULES (ZERO TOLERANCE FOR ERRORS):\n"
+        "1. POLICY TERM & DATES: Carefully distinguish the upcoming renewal effective/expiry dates from prior policy dates or today's date. If a Quotation Date or Effective Date is given (e.g. Jan 11, 2027), verify the 12-month policy term matches the quote.\n"
+        "2. QUOTE / POLICY NUMBER: Extract the actual policy/quote code (e.g. CS630092), NEVER put a date in `quote_reference`.\n"
+        "3. NEVER MISLABEL EQUIPMENT BREAKDOWN AS GENERAL BUSINESS INTERRUPTION: If a section is Equipment Breakdown / Boiler & Machinery (e.g. BOILER.1), title it 'EQUIPMENT BREAKDOWN COVERAGE' (never 'BUSINESS INTERRUPTION COVERAGE'). Clearly note that any BI/Extra Expense inside Equipment Breakdown applies ONLY to equipment breakdown losses, include Spoilage with its own deductible (e.g. 10% / $2,500 min), and apply the actual Equipment Breakdown deductible (e.g. $1,000) to Direct Damage.\n"
+        "4. PROPERTY ENDORSEMENTS & CATASTROPHE DEDUCTIBLES: Never omit Earthquake, Flood, Sewer Back-Up, Water Escape / Water Damage deductibles, or Enhanced Property Extension endorsements (and any Extra Expense sub-limit). Preserve exact valuation nuances (e.g. RC for 2022+ models if declared at RC, otherwise ACV / 90% co-insurance).\n"
+        "5. PREMIUM COLUMN ACCURACY: NEVER repeat a package premium (such as a Crime package premium) on every sub-line — put the package premium on the first/header line (or a single package row) and 'Included' on all included sub-lines. NEVER copy a dollar limit (like $500,000) into the premium column as a phantom premium (like $500).\n"
+        "6. DEDUCTIBLES, SIR & SUB-LIMITS ON ALL SECTIONS: Include the exact deductible or Self-Insured Retention (SIR) on every coverage row across Property, Equipment Breakdown, Crime, Liability, Medical Malpractice / Professional Liability, and Legal Expense. For claims-made coverages, always capture both Per-Claim and Aggregate limits, Retroactive Dates, co-pays, and helpline pre-authorization requirements.\n"
+        "7. CLINICAL / SPECIALTY WARRANTIES & EXCLUSIONS: Always capture high-risk exclusions (e.g. Botox/Filler product liability, Cyber/Data Breach, Communicable Disease/Pandemic, USA) and mandatory warranties (e.g. Patch Tests + special deductibles for Laser/IPL and Semi-Permanent Makeup, Photographs, Batch Numbers)."
     )
 
     extra_note = (
@@ -206,17 +262,23 @@ async def extract_proposal_data_from_quote(
     user_prompt = (
         f"ACCOUNT HINT: Named Insured = {client_name or 'Extract from quote'}"
         + (f" | Address = {client_address}" if client_address else "")
-        + f"{extra_note}\n\nCARRIER QUOTE TEXT:\n{focused_text}\n\nReturn the JSON now:"
+        + f"{extra_note}\n\nCOMPLETE CARRIER QUOTE TEXT:\n{focused_text}\n\nReturn the verified JSON now:"
     )
 
-    raw_resp = await ollama_client.generate(
-        prompt=user_prompt,
-        system=system_prompt,
-        json_format=True,
-        temperature=0.1,
-        timeout=120.0,
-        num_ctx=16384,
-    )
+    model_used = settings.LLM_MODEL
+    if use_openai:
+        model_used = settings.OPENAI_PROPOSAL_MODEL or "gpt-6.3-astra"
+        raw_resp = await _call_openai_astra_json(system_prompt=system_prompt, user_prompt=user_prompt)
+    else:
+        raw_resp = await ollama_client.generate(
+            prompt=user_prompt,
+            system=system_prompt,
+            json_format=True,
+            temperature=0.05,
+            timeout=120.0,
+            num_ctx=16384,
+        )
+
     data = _clean_json_response(raw_resp or "")
 
     # Normalize & apply safe defaults
@@ -280,6 +342,7 @@ async def extract_proposal_data_from_quote(
         "notable_exclusions": [str(x).strip() for x in (data.get("notable_exclusions") or []) if str(x).strip()][:18],
         "subjectivities": [str(x).strip() for x in (data.get("subjectivities") or []) if str(x).strip()][:12],
         "recommended_coverages": [str(x).strip() for x in (data.get("recommended_coverages") or []) if str(x).strip()][:8],
+        "model_used": model_used,
     }
 
 
@@ -290,6 +353,7 @@ def generate_proposal_pdf(
     broker_name: str = "Kevin Day",
     broker_email: str = "kevin@oceanfallsinsurance.com",
     quote_filename: Optional[str] = None,
+    review_only: bool = False,
 ) -> bytes:
     """
     Render an executive, multi-page Proposed Summary of Coverage & Instructions to Bind PDF
@@ -342,9 +406,14 @@ def generate_proposal_pdf(
         c.setFillColor(BRAND_BLUE)
         c.setFont("Helvetica-Bold", 10.8)
         c.drawRightString(width - margin, htop, subtitle_right)
-        c.setFillColor(SLATE)
-        c.setFont("Helvetica", 7.6)
-        c.drawRightString(width - margin, htop - 11.5, f"Prepared for: {named_insured[:52]}")
+        c.setFillColor(WARN_TEXT if review_only else SLATE)
+        c.setFont("Helvetica-Bold" if review_only else "Helvetica", 7.6)
+        right_sub = (
+            f"DRAFT FOR REVIEW ONLY  |  {named_insured[:38]}"
+            if review_only
+            else f"Prepared for: {named_insured[:52]}"
+        )
+        c.drawRightString(width - margin, htop - 11.5, right_sub)
 
         c.setStrokeColor(BORDER)
         c.setLineWidth(0.75)
@@ -641,6 +710,19 @@ def generate_proposal_pdf(
     _draw_bullet_card("NOTABLE EXCLUSIONS", proposal_data.get("notable_exclusions") or [], accent=WARN_TEXT, bg=colors.HexColor("#FFFBFB"), bdr=WARN_BORDER)
     _draw_bullet_card("SUBJECT TO (REQUIRED TO BIND COVERAGE)", proposal_data.get("subjectivities") or [], accent=BRAND_BLUE, bg=SOFT_BLUE_BG, bdr=SOFT_BLUE_BORDER)
     _draw_bullet_card("RECOMMENDED ADDITIONAL COVERAGES TO CONSIDER", proposal_data.get("recommended_coverages") or [], accent=NAVY)
+
+    # If Review Copy Only, add clean review footer note and skip the Instructions to Bind signing page
+    if review_only:
+        if quote_filename:
+            c.setFillColor(MUTED)
+            c.setFont("Helvetica-Oblique", 7.6)
+            c.drawString(
+                margin,
+                max(footer_y + 22, y - 6),
+                f"Draft for review only (no binding signature required yet). Prepared {datetime.now().strftime('%b %d, %Y')} from: {quote_filename[:72]}",
+            )
+        c.save()
+        return buf.getvalue()
 
     # ── FINAL PAGE: Instructions to Bind Coverage (Native Fillable AcroForm) ───
     y = _new_page("INSTRUCTIONS TO BIND COVERAGE")

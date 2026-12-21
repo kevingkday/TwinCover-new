@@ -29,6 +29,11 @@ class Settings(BaseSettings):
     VISION_MODEL: str = "qwen2.5vl:7b"
     EMBED_MODEL: str = "nomic-embed-text"
 
+    # High-Precision Frontier LLM for E&O-Critical Multi-Page Proposal Extraction (OpenAI GPT-6.3 Astra)
+    OPENAI_API_KEY: Optional[str] = None
+    OPENAI_PROPOSAL_MODEL: str = "gpt-6.3-astra"
+    OPENAI_REASONING_EFFORT: str = "high"
+
     # Local Audio Transcription (faster-whisper)
     WHISPER_MODEL: str = "large-v3-turbo"
     WHISPER_DEVICE: str = "auto"
