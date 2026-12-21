@@ -556,8 +556,9 @@ async def _generate_contextual_email_reply(
     try:
         generated = await ollama_client.generate(
             prompt=user_prompt,
-            system_prompt=system_prompt,
+            system=system_prompt,
             temperature=0.25,
+            timeout=60.0,
         )
         body = (generated or "").strip()
         # Strip accidental Subject: header if model included one

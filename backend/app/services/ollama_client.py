@@ -51,18 +51,22 @@ class OllamaClient:
         system: Optional[str] = None,
         json_format: bool = False,
         temperature: float = 0.0,
-        timeout: float = 60.0
+        timeout: float = 60.0,
+        num_ctx: Optional[int] = None,
     ) -> Optional[str]:
         """Send prompt to Ollama generate API with explicit temperature control."""
         url = f"{self.base_url}/api/generate"
+        options: Dict[str, Any] = {
+            "temperature": temperature,
+            "top_p": 0.9,
+        }
+        if num_ctx:
+            options["num_ctx"] = num_ctx
         payload = {
             "model": self.llm_model,
             "prompt": prompt,
             "stream": False,
-            "options": {
-                "temperature": temperature,
-                "top_p": 0.9,
-            }
+            "options": options,
         }
         if system:
             payload["system"] = system

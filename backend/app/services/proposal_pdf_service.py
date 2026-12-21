@@ -155,7 +155,7 @@ async def extract_proposal_data_from_quote(
     Use local sovereign LLM to extract a carrier-agnostic structured Proposal Summary
     from ANY carrier's commercial insurance quote PDF.
     """
-    focused_text = _select_high_signal_quote_text(quote_text, max_chars=22000)
+    focused_text = _select_high_signal_quote_text(quote_text, max_chars=24000)
 
     system_prompt = (
         "You are an expert Canadian commercial insurance broker extracting a clean, accurate "
@@ -190,10 +190,11 @@ async def extract_proposal_data_from_quote(
         '  "recommended_coverages": ["Cyber Liability - Minimum $1,000,000"]\n'
         "}\n"
         "STRICT RULES:\n"
-        "- Extract EVERY coverage section actually present in THIS quote (Property, Crime, Liability, Malpractice, Legal Expense, Cyber, Auto, Umbrella, etc.).\n"
+        "- IMPORTANT: Extract EVERY coverage section present in THIS quote (for example: Section 1 Property, Section 2 Crime, Section 3 Liability / Medical Malpractice, Section 4 Legal Expense, Cyber, Auto, Umbrella, etc.). Do NOT stop after the first section — include a separate object in `coverage_sections` for every section in the quote, and list all coverages/sub-limits/deductibles inside each section.\n"
+        "- For `carrier_name`, use the actual insurer or MGA name (e.g. 'Cansure / SPG Canada', 'Intact', 'Aviva') — never just 'AS PER SUBSCRIPTION FORM'.\n"
         "- Copy exact dollar limits, deductibles, and premiums from the quote. Never invent numbers.\n"
         "- If a coverage is included in package premium with no separate dollar premium shown, set premium to \"Included\".\n"
-        "- Keep item labels concise and readable for a client proposal."
+        "- Extract all notable exclusions, policy conditions/warranties, and binding subjectivities from the quote."
     )
 
     extra_note = (
@@ -210,9 +211,11 @@ async def extract_proposal_data_from_quote(
 
     raw_resp = await ollama_client.generate(
         prompt=user_prompt,
-        system_prompt=system_prompt,
-        json_mode=True,
+        system=system_prompt,
+        json_format=True,
         temperature=0.1,
+        timeout=120.0,
+        num_ctx=16384,
     )
     data = _clean_json_response(raw_resp or "")
 
