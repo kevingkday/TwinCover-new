@@ -877,3 +877,10 @@ class CarrierCoverageQueryResponse(BaseModel):
     answer: str
     citations: List[CarrierCoverageCitation] = []
     model_used: str = "local"
+
+
+class GenerateProposalFromQuoteRequest(BaseModel):
+    quote_artifact_id: int
+    brokerage_fee: float = 0.0
+    custom_instructions: Optional[str] = None
+    title: Optional[str] = None

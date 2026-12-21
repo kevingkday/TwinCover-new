@@ -36,6 +36,7 @@ from app.models.entities import (
 )
 from app.schemas.schemas import (
     CarrierFormTemplateResponse,
+    GenerateProposalFromQuoteRequest,
     PublicSignaturePageResponse,
     PublicSignatureSubmitRequest,
     SaveCompletedPdfRequest,
@@ -45,6 +46,11 @@ from app.schemas.schemas import (
 from app.services.job_queue import job_queue
 from app.services.notification_service import notification_service
 from app.services.pdf_esign_service import pdf_esign_service
+from app.services.proposal_pdf_service import (
+    extract_proposal_data_from_quote,
+    extract_text_from_pdf_bytes,
+    generate_proposal_pdf,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -483,6 +489,165 @@ async def create_signature_request(
         fields_schema_json=json.dumps(fields_schema),
         legal_notice_text=legal_notice,
         status="sent" if auto_send else "draft",
+        expires_at=datetime.now(timezone.utc) + timedelta(days=14),
+    )
+    db.add(req)
+    db.commit()
+    db.refresh(req)
+
+    return _serialize_request(req, db)
+
+
+@router.post(
+    "/submissions/{submission_id}/generate-proposal",
+    response_model=SignatureRequestResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def generate_proposal_from_quote_artifact(
+    submission_id: int,
+    payload: GenerateProposalFromQuoteRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Generate an executive Ocean Falls-branded Proposed Summary of Coverage & Instructions to Bind
+    fillable PDF directly from ANY selected carrier quote PDF in the deal's Evidence Vault, and
+    open it as a signable request ready for review, PDF editing, and Client Sign Link delivery.
+    """
+    sub = (
+        db.query(Submission)
+        .filter(Submission.id == submission_id, Submission.broker_id == current_user.id)
+        .first()
+    )
+    if not sub:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found.")
+
+    art = (
+        db.query(EvidenceArtifact)
+        .filter(
+            EvidenceArtifact.id == payload.quote_artifact_id,
+            EvidenceArtifact.submission_id == sub.id,
+            EvidenceArtifact.broker_id == current_user.id,
+        )
+        .first()
+    )
+    if not art:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selected quote document not found on this deal.")
+
+    quote_text = ""
+    meta = json.loads(art.metadata_json or "{}")
+    quote_filename = meta.get("original_filename") or os.path.basename(art.file_path or "carrier_quote.pdf")
+
+    if art.raw_text_or_transcript:
+        try:
+            raw_obj = json.loads(art.raw_text_or_transcript)
+            segs = raw_obj.get("segments") or raw_obj.get("pages") or []
+            if segs:
+                quote_text = "\n\n".join(
+                    f"[{s.get('reference') or f'Page {i + 1}'}]\n{s.get('text') or ''}"
+                    for i, s in enumerate(segs)
+                    if s.get("text")
+                )
+            elif raw_obj.get("text"):
+                quote_text = str(raw_obj["text"])
+        except Exception:
+            quote_text = str(art.raw_text_or_transcript)
+
+    if len(quote_text.strip()) < 100 and art.file_path and os.path.exists(art.file_path):
+        with open(art.file_path, "rb") as f:
+            quote_text = extract_text_from_pdf_bytes(f.read())
+
+    if not quote_text.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not extract readable text from the selected quote PDF.",
+        )
+
+    client_obj = db.query(Client).filter(Client.id == sub.client_id).first()
+
+    proposal_data = await extract_proposal_data_from_quote(
+        quote_text=quote_text,
+        client_name=client_obj.name if client_obj else None,
+        client_address=getattr(client_obj, "address", None) if client_obj else None,
+        brokerage_fee=payload.brokerage_fee or 0.0,
+        custom_instructions=payload.custom_instructions,
+    )
+
+    agency_name = (current_user.agency_name or "").strip()
+    if not agency_name or agency_name.lower() == "twincover commercial advisors":
+        agency_name = "Ocean Falls Insurance Services Limited"
+
+    proposal_pdf_bytes = generate_proposal_pdf(
+        proposal_data=proposal_data,
+        agency_name=agency_name,
+        broker_name=current_user.full_name or "Kevin Day",
+        broker_email=current_user.email or "kevin@oceanfallsinsurance.com",
+        quote_filename=quote_filename,
+    )
+
+    esign_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{sub.id}", "esign")
+    os.makedirs(esign_dir, exist_ok=True)
+    safe_client = re.sub(r"[^a-zA-Z0-9._-]", "_", (client_obj.name if client_obj else "Client"))[:40]
+    out_filename = f"Proposed_Summary_of_Coverage_{safe_client}.pdf"
+    blank_path = os.path.join(esign_dir, f"proposal_{uuid.uuid4().hex[:10]}_{out_filename}")
+    with open(blank_path, "wb") as f:
+        f.write(proposal_pdf_bytes)
+
+    fields_schema, _is_acro, legal_notice = pdf_esign_service.extract_acroform_fields(proposal_pdf_bytes)
+
+    signer_name = (client_obj.primary_contact if client_obj else None) or None
+    signer_email = (client_obj.email if client_obj else None) or None
+    signer_position = None
+    prior_req = (
+        db.query(SignatureRequest)
+        .filter(
+            SignatureRequest.client_id == sub.client_id,
+            SignatureRequest.broker_id == current_user.id,
+        )
+        .order_by(SignatureRequest.updated_at.desc())
+        .first()
+    )
+    if prior_req:
+        if not signer_name and prior_req.signer_name:
+            signer_name = prior_req.signer_name
+        if not signer_email and prior_req.signer_email:
+            signer_email = prior_req.signer_email
+        if prior_req.signer_position:
+            signer_position = prior_req.signer_position
+
+    for f_item in fields_schema:
+        low = f"{f_item.get('name', '')} {f_item.get('label', '')}".lower()
+        if signer_name and ("print name" in low or "printed_name" in low):
+            f_item["value"] = signer_name
+            f_item["source_hint"] = "From client profile"
+        elif signer_position and "position" in low:
+            f_item["value"] = signer_position
+            f_item["source_hint"] = "Saved from prior form"
+
+    req_title = (
+        (payload.title or "").strip()
+        or f"Proposed Summary of Coverage — {client_obj.name if client_obj else sub.title}"
+    )
+    broker_note = (
+        f"Please review your Proposed Summary of Coverage prepared from {proposal_data.get('carrier_name') or 'the carrier quote'}. "
+        "To instruct us to bind coverage, please review the limits, deductibles, conditions, and subjectivities, then sign and date the Instructions to Bind on the final page."
+    )
+
+    req = SignatureRequest(
+        token=secrets.token_urlsafe(32),
+        submission_id=sub.id,
+        client_id=sub.client_id,
+        broker_id=current_user.id,
+        title=req_title[:250],
+        signer_name=signer_name,
+        signer_email=signer_email,
+        signer_position=signer_position,
+        broker_note=broker_note,
+        blank_pdf_path=blank_path,
+        blank_pdf_filename=out_filename,
+        fields_schema_json=json.dumps(fields_schema),
+        legal_notice_text=legal_notice,
+        status="draft",
         expires_at=datetime.now(timezone.utc) + timedelta(days=14),
     )
     db.add(req)

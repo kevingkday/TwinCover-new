@@ -480,3 +480,105 @@ def test_carrier_form_library_direct_pdf_save_and_signudoc_export(client: TestCl
     assert del_resp.status_code == 204
     list_after = client.get("/api/esign/templates", headers=headers)
     assert all(t["id"] != tmpl_id for t in list_after.json())
+
+
+def test_generate_proposal_from_any_quote_artifact(client: TestClient):
+    """Verify generating an Ocean Falls Proposed Summary of Coverage & Instructions to Bind from a quote artifact."""
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "proposal_broker@northstarbrokerage.ca",
+            "password": "TwinCover2026!",
+            "full_name": "Kevin Day",
+            "agency_name": "Ocean Falls Insurance Services Limited",
+        },
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    broker_id = reg.json()["user"]["id"]
+
+    c_resp = client.post(
+        "/api/clients/",
+        json={
+            "name": "MarjanDaVinci Laser & Cosmetics Inc.",
+            "primary_contact": "Dr. Vahid Sahiholnasab",
+            "email": "drsahih@marjandavinci.com",
+        },
+        headers=headers,
+    )
+    assert c_resp.status_code == 201
+    c_id = c_resp.json()["id"]
+
+    sub_resp = client.post(
+        "/api/submissions/",
+        json={
+            "client_id": c_id,
+            "title": "MarjanDaVinci — SPG Renewal",
+            "specialty_line": "general_commercial",
+        },
+        headers=headers,
+    )
+    assert sub_resp.status_code == 201
+    sub_id = sub_resp.json()["id"]
+
+    # Seed a mock carrier quote EvidenceArtifact in DB
+    db = TestingSessionLocal()
+    try:
+        art = EvidenceArtifact(
+            submission_id=sub_id,
+            client_id=c_id,
+            broker_id=broker_id,
+            artifact_type="pdf",
+            file_path="",
+            raw_text_or_transcript='{"segments": [{"reference": "Page 1", "text": "INSURANCE QUOTATION SUMMARY Total Quoted Premium $9,385 Cansure Policy Fee $250 Equipment $198,000 Deductible $5,000"}]}',
+            metadata_json='{"original_filename": "Quote_2_Cansure.pdf"}',
+        )
+        db.add(art)
+        db.commit()
+        db.refresh(art)
+        art_id = art.id
+    finally:
+        db.close()
+
+    # Override ollama_client.generate to return structured proposal JSON
+    orig_gen = ollama_client.generate
+
+    async def _mock_proposal_gen(*args, **kwargs):
+        return (
+            '{"named_insured": "MarjanDaVinci Laser & Cosmetics Inc.",'
+            '"carrier_name": "Cansure / SPG Canada",'
+            '"effective_date": "Jan 11, 2026",'
+            '"expiry_date": "Jan 11, 2027",'
+            '"coverage_sections": [{"section_title": "PROPERTY COVERAGE", "items": [{"coverage": "Equipment (ACV)", "deductible": "$5,000", "limit": "$198,000", "premium": "$624"}]}],'
+            '"payment_summary": {"policy_premium": "$9,385", "underwriter_fee": "$250", "minimum_retained_premium": "$1,877"},'
+            '"conditions": ["90% Co-Insurance"],'
+            '"notable_exclusions": ["Terrorism Exclusion"],'
+            '"subjectivities": ["Signed Instructions to Bind"]}'
+        )
+
+    ollama_client.generate = _mock_proposal_gen
+    try:
+        resp = client.post(
+            f"/api/esign/submissions/{sub_id}/generate-proposal",
+            json={"quote_artifact_id": art_id, "brokerage_fee": 580},
+            headers=headers,
+        )
+    finally:
+        ollama_client.generate = orig_gen
+
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["is_acroform"] is True
+    assert "Proposed Summary of Coverage" in data["title"]
+    field_types = {f["name"]: f["field_type"] for f in data["fields"]}
+    assert field_types.get("Signature_of_Applicant") == "signature"
+
+    # Verify generated blank PDF streams and contains extracted quote numbers + total with brokerage fee ($10,215)
+    pdf_dl = client.get(f"/api/esign/requests/{data['id']}/blank.pdf", headers=headers)
+    assert pdf_dl.status_code == 200
+    reader = PdfReader(io.BytesIO(pdf_dl.content))
+    full_text = "\n".join(p.extract_text() or "" for p in reader.pages)
+    assert "$198,000" in full_text
+    assert "$10,215" in full_text
+    assert "Instructions to Bind Coverage" in full_text
+

@@ -69,6 +69,13 @@ export const esignApi = {
     });
   },
 
+  async generateProposalFromQuote(submissionId, payload) {
+    return apiRequest(`/esign/submissions/${submissionId}/generate-proposal`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   async fetchBlankPdfArrayBuffer(requestId) {
     const blob = await apiRequest(`/esign/requests/${requestId}/blank.pdf`, {
       responseType: 'blob',

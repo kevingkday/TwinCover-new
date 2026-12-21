@@ -19,6 +19,7 @@ import {
   List,
   FileCheck2,
   Search,
+  Sparkles,
 } from 'lucide-react';
 import { esignApi } from '../api/esignApi';
 import InteractivePdfFormEditor from './InteractivePdfFormEditor';
@@ -86,6 +87,66 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
   const [saveAsTemplate, setSaveAsTemplate] = useState(true);
   const [templateName, setTemplateName] = useState('');
   const [carrierName, setCarrierName] = useState('');
+
+  // Proposed Summary of Coverage generator from any Quote PDF in Evidence Vault
+  const pdfVaultArtifacts = useMemo(() => {
+    const arts = [...(submission?.evidence_artifacts || [])]
+      .filter((a) => {
+        const fname = (a.metadata_json?.original_filename || '').toLowerCase();
+        return a.artifact_type === 'pdf' || fname.endsWith('.pdf');
+      })
+      .sort((a, b) => (b.id || 0) - (a.id || 0));
+    return arts;
+  }, [submission?.evidence_artifacts]);
+
+  const [selectedQuoteArtifactId, setSelectedQuoteArtifactId] = useState('');
+  const [proposalBrokerageFee, setProposalBrokerageFee] = useState('');
+  const [proposalCustomNotes, setProposalCustomNotes] = useState('');
+  const [generatingProposal, setGeneratingProposal] = useState(false);
+
+  useEffect(() => {
+    if (pdfVaultArtifacts.length === 0) {
+      setSelectedQuoteArtifactId('');
+      return;
+    }
+    const stillExists = pdfVaultArtifacts.some((a) => String(a.id) === String(selectedQuoteArtifactId));
+    if (!stillExists) {
+      const preferred =
+        pdfVaultArtifacts.find((a) =>
+          (a.metadata_json?.original_filename || '').toLowerCase().includes('quote')
+        ) || pdfVaultArtifacts[0];
+      setSelectedQuoteArtifactId(String(preferred.id));
+    }
+  }, [pdfVaultArtifacts]);
+
+  const handleGenerateProposalFromQuote = async (e) => {
+    e.preventDefault();
+    if (!selectedQuoteArtifactId) {
+      setError('Please select a carrier quote PDF from the Evidence Vault.');
+      return;
+    }
+    setGeneratingProposal(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const feeNum = parseFloat(String(proposalBrokerageFee || '0').replace(/[^0-9.]/g, '')) || 0;
+      const created = await esignApi.generateProposalFromQuote(submission.id, {
+        quote_artifact_id: Number(selectedQuoteArtifactId),
+        brokerage_fee: feeNum,
+        custom_instructions: proposalCustomNotes.trim() || null,
+      });
+      await loadTemplatesAndRequests();
+      syncSelectedRequest(created);
+      setEditorMode('pdf');
+      setSuccessMsg(
+        'Generated Proposed Summary of Coverage & Instructions to Bind from the selected quote. Review below and click Copy Client Link or Email Client when ready.'
+      );
+    } catch (err) {
+      setError(err.message || 'Failed to generate Proposed Summary of Coverage.');
+    } finally {
+      setGeneratingProposal(false);
+    }
+  };
 
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -581,6 +642,95 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
             </div>
           </form>
         </div>
+
+        {/* Option 3: Generate Proposed Summary of Coverage & Instructions to Bind from ANY Quote PDF */}
+        <form
+          onSubmit={handleGenerateProposalFromQuote}
+          style={{
+            marginTop: '14px',
+            padding: '14px 16px',
+            borderRadius: '10px',
+            background: '#EFF6FF',
+            border: '1px solid #BFDBFE',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', fontWeight: 800, color: '#0F172A' }}>
+              <Sparkles size={15} color="#2563EB" />
+              <span>3. Generate Proposed Summary of Coverage &amp; Instructions to Bind (from Any Carrier Quote)</span>
+            </div>
+            <span style={{ fontSize: '11px', fontWeight: 600, color: '#1D4ED8' }}>
+              Ocean Falls Executive Template • Auto-Adapts to Any Carrier Quote
+            </span>
+          </div>
+
+          {pdfVaultArtifacts.length === 0 ? (
+            <div style={{ fontSize: '12px', color: '#475569' }}>
+              No PDF quotes in this deal&apos;s Evidence Vault yet. Forward a carrier quote email or upload a quote PDF in Tab 2 first.
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(240px, 2fr) minmax(130px, 0.7fr) minmax(200px, 1.5fr) auto', gap: '8px', alignItems: 'end' }}>
+              <div>
+                <label className="form-label" style={{ fontSize: '11px', marginBottom: '3px', color: '#1E3A8A' }}>
+                  Source Quote PDF (from Evidence Vault)
+                </label>
+                <select
+                  className="form-select"
+                  value={selectedQuoteArtifactId}
+                  onChange={(e) => setSelectedQuoteArtifactId(e.target.value)}
+                  style={{ fontSize: '12px', padding: '6px 8px', background: '#FFFFFF' }}
+                >
+                  {pdfVaultArtifacts.map((art) => (
+                    <option key={art.id} value={String(art.id)}>
+                      art_{art.id} — {art.metadata_json?.original_filename || `PDF #${art.id}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="form-label" style={{ fontSize: '11px', marginBottom: '3px', color: '#1E3A8A' }}>
+                  Brokerage Fee ($)
+                </label>
+                <input
+                  type="text"
+                  className="form-input"
+                  value={proposalBrokerageFee}
+                  onChange={(e) => setProposalBrokerageFee(e.target.value)}
+                  placeholder="Optional (e.g. 580)"
+                  style={{ fontSize: '12px', padding: '6px 8px', background: '#FFFFFF' }}
+                />
+              </div>
+
+              <div>
+                <label className="form-label" style={{ fontSize: '11px', marginBottom: '3px', color: '#1E3A8A' }}>
+                  Optional Proposal Instructions
+                </label>
+                <input
+                  type="text"
+                  className="form-input"
+                  value={proposalCustomNotes}
+                  onChange={(e) => setProposalCustomNotes(e.target.value)}
+                  placeholder="e.g. Highlight $198k Equipment ACV & Cyber option"
+                  style={{ fontSize: '12px', padding: '6px 8px', background: '#FFFFFF' }}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={generatingProposal || !selectedQuoteArtifactId}
+                className="btn btn-primary btn-sm"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '7px 14px', whiteSpace: 'nowrap' }}
+              >
+                <Sparkles size={14} />
+                <span>{generatingProposal ? 'Extracting & Building PDF...' : 'Generate Proposal PDF'}</span>
+              </button>
+            </div>
+          )}
+        </form>
       </div>
 
       {/* Active Direct In-PDF Editor */}
