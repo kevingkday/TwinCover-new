@@ -1,11 +1,24 @@
 """
 Carrier-Agnostic Proposed Summary of Coverage & Instructions to Bind PDF Service.
 
-1. Extracts structured coverage schedules, deductibles, limits, premiums, fees, conditions,
-   exclusions, and binding subjectivities from ANY carrier quote PDF using local sovereign AI.
-2. Renders a clean, executive multi-page Ocean Falls Insurance Services PDF matching the
-   exact visual identity of the Statement of Values, ending with a fillable AcroForm
-   "Instructions to Bind Coverage" page ready for TwinCover's Direct PDF Editor & Client Sign Link.
+Pipeline:
+1. `quote_pdf_preprocessor.prepare_quote_extraction_bundle()`:
+   - Layout-preserving PyMuPDF (`fitz`) extraction (preserves thin glyphs & Roman numerals).
+   - Filters out marketing noise while keeping all Declarations, Schedules, and Subscription pages.
+   - Deterministically inventories all referenced form/endorsement codes and builds a targeted
+     wording digest from deep policy pages (`SUMMARY OF COVERAGES`, `SUBSCRIPTION FORM`, etc.).
+2. `extract_proposal_data_from_quote()`:
+   - Strict model-agnostic prompt (zero commission leakage, zero AI meta-commentary, strict
+     Equipment Breakdown vs. Business Interruption separation, distinct term/ref fields).
+   - Uses OpenAI `gpt-6.3-astra` (`reasoning: high`) when `OPENAI_API_KEY` is configured,
+     falling back to local Ollama otherwise.
+3. `quote_summary_validator.validate_and_reconcile_proposal()`:
+   - Deterministic Python reconciliation gate (premium math, section separation, term sanity,
+     Declarations form-code completeness audit, regex scrubber, canonical Named Insured).
+4. `generate_proposal_pdf()`:
+   - Hardened ReportLab PDF builder using wrapping `Paragraph` + `Table` flowables so
+     metadata grids and section banners NEVER clip or truncate.
+   - First-class `mode="review_draft"` vs `mode="bind_ready"`.
 """
 import io
 import json
@@ -13,33 +26,30 @@ import logging
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from xml.sax.saxutils import escape as xml_escape
 
 import httpx
-from pypdf import PdfReader
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfgen import canvas
+from reportlab.platypus import Paragraph, Table, TableStyle
 
 from app.core.config import settings
 from app.services.ollama_client import ollama_client
+from app.services.quote_pdf_preprocessor import (
+    extract_pages_layout_preserving,
+    prepare_quote_extraction_bundle,
+)
+from app.services.quote_summary_validator import (
+    canonicalize_named_insured,
+    fmt_currency,
+    parse_currency,
+    validate_and_reconcile_proposal,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def _parse_currency_number(val: Any) -> float:
-    if val is None:
-        return 0.0
-    s = re.sub(r"[^0-9.\-]", "", str(val))
-    try:
-        return float(s) if s else 0.0
-    except ValueError:
-        return 0.0
-
-
-def _fmt_money(amount: float) -> str:
-    if abs(amount - round(amount)) < 0.005:
-        return f"${amount:,.0f}"
-    return f"${amount:,.2f}"
 
 
 def _wrap_text(c: canvas.Canvas, text: str, font_name: str, font_size: float, max_width: float) -> List[str]:
@@ -69,7 +79,6 @@ def _clean_json_response(raw_text: str) -> Dict[str, Any]:
     txt = (raw_text or "").strip()
     if not txt:
         return {}
-    # Strip markdown code fences if present
     m = re.search(r"```(?:json)?\s*([\s\S]*?)```", txt, re.I)
     if m:
         txt = m.group(1).strip()
@@ -86,64 +95,9 @@ def _clean_json_response(raw_text: str) -> Dict[str, Any]:
 
 
 def extract_text_from_pdf_bytes(pdf_bytes: bytes) -> str:
-    """Extract page-tagged text from raw PDF bytes using pypdf."""
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    chunks: List[str] = []
-    for idx, page in enumerate(reader.pages, start=1):
-        try:
-            txt = (page.extract_text() or "").strip()
-        except Exception:
-            txt = ""
-        if txt:
-            chunks.append(f"[Page {idx}]\n{txt}")
-    return "\n\n".join(chunks)
-
-
-def _select_high_signal_quote_text(full_text: str, max_chars: int = 22000) -> str:
-    """Prioritize quotation summary, coverage schedule, exclusion, and subjectivity pages."""
-    if len(full_text) <= max_chars:
-        return full_text
-    pages = re.split(r"(?=\[Page \d+\])", full_text)
-    scored: List[tuple[int, int, str]] = []
-    keywords = (
-        "quotation summary",
-        "section ",
-        "coverage",
-        "deductible",
-        "limit",
-        "premium",
-        "exclusion",
-        "subject to",
-        "subjectivit",
-        "condition",
-        "warranty",
-        "co-ins",
-        "policy fee",
-        "retained",
-        "property",
-        "liability",
-        "crime",
-        "cyber",
-        "legal expense",
-    )
-    for idx, p in enumerate(pages):
-        low = p.lower()
-        score = sum(1 for kw in keywords if kw in low)
-        if idx <= 1:
-            score += 5
-        scored.append((score, idx, p))
-
-    # Keep highest-signal pages in original page order within budget
-    scored.sort(key=lambda x: (-x[0], x[1]))
-    chosen_indices = set()
-    budget = 0
-    for _sc, idx, p in scored:
-        if budget + len(p) <= max_chars or not chosen_indices:
-            chosen_indices.add(idx)
-            budget += len(p)
-
-    ordered = [pages[i] for i in sorted(chosen_indices)]
-    return "\n\n".join(ordered)[:max_chars]
+    """Layout-preserving page-tagged text extraction using PyMuPDF (`fitz`) with `pypdf` fallback."""
+    pages = extract_pages_layout_preserving(pdf_bytes)
+    return "\n\n".join(f"[{p['reference']}]\n{p['text']}" for p in pages if p.get("text"))
 
 
 async def _call_openai_astra_json(
@@ -183,7 +137,6 @@ async def _call_openai_astra_json(
     if isinstance(body.get("output_text"), str) and body["output_text"].strip():
         return body["output_text"].strip()
 
-    # Extract assistant text from Responses API `output` array
     parts: List[str] = []
     for item in body.get("output") or []:
         if not isinstance(item, dict):
@@ -195,41 +148,56 @@ async def _call_openai_astra_json(
 
 
 async def extract_proposal_data_from_quote(
-    quote_text: str,
+    quote_text: str = "",
     client_name: Optional[str] = None,
     client_address: Optional[str] = None,
     brokerage_fee: float = 0.0,
     custom_instructions: Optional[str] = None,
     quote_filename: Optional[str] = None,
+    quote_pdf_bytes: Optional[bytes] = None,
 ) -> Dict[str, Any]:
     """
-    Extract a carrier-agnostic, E&O-verified structured Proposal Summary from ANY carrier's
-    commercial insurance quote PDF. Uses OpenAI `gpt-6.3-astra` when `OPENAI_API_KEY` is
-    configured, falling back to local Ollama otherwise.
+    Extract, validate, and reconcile a carrier-agnostic Proposed Summary of Coverage
+    from ANY carrier's commercial insurance quote PDF.
     """
     use_openai = bool((settings.OPENAI_API_KEY or "").strip())
-    # GPT-6.3 Astra has a 272k+ token window -> pass the entire quote with zero truncation!
-    focused_text = quote_text[:120000] if use_openai else _select_high_signal_quote_text(quote_text, max_chars=24000)
+    bundle = prepare_quote_extraction_bundle(
+        pdf_bytes=quote_pdf_bytes,
+        fallback_text=quote_text,
+        max_decl_chars=90000 if use_openai else 18000,
+        max_wording_chars=24000 if use_openai else 6000,
+    )
 
-    # Zero hardcoded example dates, limits, or coverages -> prevents example leakage!
+    declarations_text = bundle["declarations_text"]
+    wording_digest = bundle["wording_digest"]
+    form_codes = bundle["form_codes"]
+    sub_insurers = bundle["subscription_insurers"]
+
+    form_code_summary = "\n".join(
+        f"- {fc['code']}: {fc['title'] or '(referenced on Declarations)'}"
+        for fc in form_codes
+        if not fc.get("is_boilerplate")
+    )
+
     system_prompt = (
         "You are a senior Canadian commercial insurance broker & E&O compliance reviewer extracting an "
-        "exact, zero-error Proposed Summary of Coverage from a carrier insurance quotation.\n"
+        "exact, client-ready Proposed Summary of Coverage from a carrier insurance quotation.\n"
         "Return ONLY valid JSON matching this schema (no commentary, no markdown):\n"
         "{\n"
-        '  "named_insured": "<exact legal Named Insured from quote>",\n'
+        '  "named_insured": "<exact canonical legal Named Insured from quote>",\n'
         '  "mailing_address": "<exact full mailing address including street, suite, city, province, postal code>",\n'
         '  "occupancy": "<exact business operations / occupancy>",\n'
         '  "locations": ["<Location # and full address + construction class if shown>"],\n'
-        '  "carrier_name": "<actual MGA / Insurer name, e.g. Cansure / SPG Canada — NEVER write AS PER SUBSCRIPTION FORM alone>",\n'
-        '  "quote_reference": "<actual policy or quote number, NEVER a date>",\n'
-        '  "effective_date": "<exact policy effective date from quote, e.g. Jan 11, 2027>",\n'
-        '  "expiry_date": "<exact policy expiry date (typically +1 year from effective date)>",\n'
+        '  "carrier_name": "<actual MGA / Insurer name — never write AS PER SUBSCRIPTION FORM alone>",\n'
+        '  "quote_or_policy_ref": "<actual policy or quote number code, NEVER a date>",\n'
+        '  "quotation_date": "<quotation date printed on the quote if any>",\n'
+        '  "policy_term_start": "<exact policy effective date>",\n'
+        '  "policy_term_end": "<exact policy expiry date>",\n'
         '  "coverage_sections": [\n'
         '    {\n'
-        '      "section_title": "<exact section title from quote>",\n'
+        '      "section_title": "<exact coverage section title>",\n'
         '      "items": [\n'
-        '        {"coverage": "<coverage description + valuation/co-ins nuance if applicable>", "deductible": "<exact deductible or SIR>", "limit": "<exact limit / aggregate>", "premium": "<exact premium or Included>"}\n'
+        '        {"coverage": "<coverage description + valuation/co-ins qualifier>", "deductible": "<exact deductible or SIR, or —>", "limit": "<exact limit / aggregate>", "premium": "<exact premium or Included>"}\n'
         '      ]\n'
         '    }\n'
         '  ],\n'
@@ -239,19 +207,21 @@ async def extract_proposal_data_from_quote(
         '    "minimum_retained_premium": "<exact minimum retained premium if shown, else empty string>",\n'
         '    "taxes": "<taxes if shown, else empty string>"\n'
         '  },\n'
-        '  "conditions": ["<key policy conditions, valuation clauses, co-insurance, warranties, patch-test / photo / batch-number requirements, retroactive dates, co-pays, helpline rules>"],\n'
-        '  "notable_exclusions": ["<every notable exclusion actually listed in the quote, e.g. Botox/Filler, Cyber/Data Breach, Communicable Disease/Pandemic, Terrorism, Mould/Fungi, USA, etc.>"],\n'
-        '  "subjectivities": ["<ONLY the actual binding subjectivities/requirements stated in the quote — do not invent generic ones>"],\n'
-        '  "recommended_coverages": ["<optional coverage gaps worth flagging to the insured based strictly on what is missing/excluded in this quote, e.g. General Business Interruption if only Equipment Breakdown BI exists, or Cyber if excluded>"]\n'
+        '  "conditions": ["<clean client-facing policy conditions, valuation clauses, co-insurance, warranties, patch-test / photo / batch-number requirements, retroactive dates, co-pays, helpline rules>"],\n'
+        '  "notable_exclusions": ["<clean client-facing notable exclusions from the quote>"],\n'
+        '  "subjectivities": ["<ONLY the actual binding subjectivities stated in the quote>"],\n'
+        '  "recommended_coverages": ["<clean client-facing coverage recommendations based on actual gaps/exclusions>"],\n'
+        '  "broker_review_flags": [\n'
+        '    {"severity": "high|warning|info", "code": "SHORT_CODE", "message": "<internal broker-only note about any missing data, ambiguity, or E&O item>"}\n'
+        '  ]\n'
         "}\n"
-        "CRITICAL E&O ACCURACY RULES (ZERO TOLERANCE FOR ERRORS):\n"
-        "1. POLICY TERM & DATES: Carefully distinguish the upcoming renewal effective/expiry dates from prior policy dates or today's date. If the quote specifies a Quotation Date that represents the renewal date (e.g. Monday, January 11, 2027) and no separate effective date is printed, use that date as `effective_date` and +1 year as `expiry_date`.\n"
-        "2. QUOTE / POLICY NUMBER: Extract the actual policy/quote code from the quote text or source filename (e.g. CS630092), NEVER put a date in `quote_reference`.\n"
-        "3. NEVER MISLABEL EQUIPMENT BREAKDOWN AS GENERAL BUSINESS INTERRUPTION: If a section is Equipment Breakdown / Boiler & Machinery (e.g. BOILER.1), title it 'EQUIPMENT BREAKDOWN COVERAGE' (never 'BUSINESS INTERRUPTION COVERAGE'). Clearly note that any BI/Extra Expense inside Equipment Breakdown applies ONLY to equipment breakdown losses, include Spoilage with its own deductible (e.g. 10% / $2,500 min), and apply the actual Equipment Breakdown deductible (e.g. $1,000) to Direct Damage.\n"
-        "4. PROPERTY ENDORSEMENTS & CATASTROPHE DEDUCTIBLES: Never omit Earthquake, Flood, Sewer Back-Up, Water Escape / Water Damage deductibles, or Enhanced Property Extension endorsements (and any Extra Expense sub-limit). Preserve exact valuation nuances (e.g. RC for 2022+ models if declared at RC, otherwise ACV / 90% co-insurance).\n"
-        "5. PREMIUM COLUMN ACCURACY: NEVER repeat a package premium (such as a Crime package premium) on every sub-line — put the package premium on the first/header line (or a single package row) and 'Included' on all included sub-lines. NEVER copy a dollar limit (like $500,000) into the premium column as a phantom premium (like $500).\n"
-        "6. DEDUCTIBLES, SIR & SUB-LIMITS ON ALL SECTIONS: Include the exact deductible or Self-Insured Retention (SIR) on every coverage row across Property, Equipment Breakdown, Crime, Liability, Medical Malpractice / Professional Liability, and Legal Expense. For claims-made coverages, always capture both Per-Claim and Aggregate limits, Retroactive Dates, co-pays, and helpline pre-authorization requirements.\n"
-        "7. CLINICAL / SPECIALTY WARRANTIES & EXCLUSIONS: Always capture high-risk exclusions (e.g. Botox/Filler product liability, Cyber/Data Breach, Communicable Disease/Pandemic, USA) and mandatory warranties (e.g. Patch Tests + special deductibles for Laser/IPL and Semi-Permanent Makeup, Photographs, Batch Numbers)."
+        "HARD CLIENT-SAFETY & E&O RULES:\n"
+        "1. ZERO BROKER COMMISSION LEAKAGE: NEVER include broker commission percentages or dollar amounts anywhere in client-facing fields.\n"
+        "2. ZERO AI META-COMMENTARY IN CLIENT FIELDS: NEVER write phrases like 'inferred from', 'not shown in the supplied text', 'not expressly printed', 'not stated in the supplied', 'based on the provided excerpt', 'supplied text', or 'provided document' in any client-facing field. Put ALL internal uncertainties or missing-data notes ONLY in `broker_review_flags`.\n"
+        "3. STRICT SECTION SEPARATION: NEVER place Equipment Breakdown (BOILER.1 / Boiler & Machinery) under general 'Business Interruption Coverage'. Place it under 'EQUIPMENT BREAKDOWN COVERAGE' and explicitly note that any BI / Extra Expense inside it applies only to equipment breakdown losses.\n"
+        "4. PACKAGE PREMIUMS VS SUB-LIMITS: Put a package premium ONLY on the primary coverage row and set all included sub-rows to 'Included'. NEVER repeat a package premium on every sub-row and NEVER mistake a dollar limit for a premium.\n"
+        "5. MANDATORY HIGH-RISK E&O ITEMS: Capture every catastrophe/water deductible (Earthquake % & min, Flood, Sewer Back-Up, Water Escape), Property Extension sub-limits (e.g. Extra Expense), conditional valuation qualifiers (e.g. RC for 2022+ models vs ACV), Claims-Made Retroactive Dates, Combined/Shared Aggregate limits, ALL clinical/operational warranties & documentation requirements referenced on Declarations (even if no limit/premium is printed next to them), Legal Expense co-pays/helpline pre-authorization, and material exclusions.\n"
+        "6. CLEAN DATES & REFERENCE: Keep `policy_term_start`, `policy_term_end`, `quotation_date`, and `quote_or_policy_ref` distinct. Never put a date in `quote_or_policy_ref`."
     )
 
     extra_note = (
@@ -260,12 +230,26 @@ async def extract_proposal_data_from_quote(
         else ""
     )
 
-    user_prompt = (
+    parts_prompt = [
         f"ACCOUNT HINT: Named Insured = {client_name or 'Extract from quote'}"
         + (f" | Address = {client_address}" if client_address else "")
         + (f" | Source Quote Filename = {quote_filename}" if quote_filename else "")
-        + f"{extra_note}\n\nCOMPLETE CARRIER QUOTE TEXT:\n{focused_text}\n\nReturn the verified JSON now:"
-    )
+    ]
+    if sub_insurers:
+        parts_prompt.append("SUBSCRIBING INSURERS FOUND:\n" + "\n".join(f"- {s}" for s in sub_insurers))
+    if form_code_summary:
+        parts_prompt.append(
+            "DETERMINISTIC DECLARATIONS FORM / ENDORSEMENT INVENTORY (ensure every relevant item is reflected):\n"
+            + form_code_summary
+        )
+    if extra_note:
+        parts_prompt.append(extra_note)
+    parts_prompt.append(f"DECLARATIONS & QUOTE SCHEDULES:\n{declarations_text}")
+    if wording_digest:
+        parts_prompt.append(f"TARGETED WORDING DIGEST (Matched Schedules & Conditions):\n{wording_digest}")
+    parts_prompt.append("Return the verified client-ready JSON now:")
+
+    user_prompt = "\n\n".join(parts_prompt)
 
     model_used = settings.LLM_MODEL
     if use_openai:
@@ -283,8 +267,8 @@ async def extract_proposal_data_from_quote(
 
     data = _clean_json_response(raw_resp or "")
 
-    # Normalize & apply safe defaults
-    named_insured = str(data.get("named_insured") or client_name or "Named Insured").strip()
+    # Normalize core structure before running the deterministic Python validation gate
+    named_insured = canonicalize_named_insured(data.get("named_insured") or client_name)
     mailing_address = str(data.get("mailing_address") or client_address or "").strip()
     occupancy = str(data.get("occupancy") or "").strip()
     locations = data.get("locations") if isinstance(data.get("locations"), list) else []
@@ -316,36 +300,58 @@ async def extract_proposal_data_from_quote(
             coverage_sections.append({"section_title": title, "items": items})
 
     pay = data.get("payment_summary") if isinstance(data.get("payment_summary"), dict) else {}
-    prem_num = _parse_currency_number(pay.get("policy_premium"))
-    uw_fee_num = _parse_currency_number(pay.get("underwriter_fee"))
-    tax_num = _parse_currency_number(pay.get("taxes"))
+    prem_num = parse_currency(pay.get("policy_premium")) or 0.0
+    uw_fee_num = parse_currency(pay.get("underwriter_fee")) or 0.0
+    tax_num = parse_currency(pay.get("taxes")) or 0.0
     broker_fee_num = max(0.0, float(brokerage_fee or 0.0))
     total_num = prem_num + uw_fee_num + broker_fee_num + tax_num
 
-    return {
+    raw_flags = data.get("broker_review_flags") if isinstance(data.get("broker_review_flags"), list) else []
+    parsed_flags: List[Dict[str, str]] = []
+    for fl in raw_flags:
+        if isinstance(fl, dict) and fl.get("message"):
+            parsed_flags.append({
+                "severity": str(fl.get("severity") or "info").lower(),
+                "code": str(fl.get("code") or "BROKER_NOTE").upper(),
+                "message": str(fl.get("message")).strip(),
+            })
+
+    normalized = {
         "named_insured": named_insured,
         "mailing_address": mailing_address,
         "occupancy": occupancy,
         "locations": locations,
         "carrier_name": str(data.get("carrier_name") or "Commercial Insurer").strip(),
-        "quote_reference": str(data.get("quote_reference") or "").strip(),
-        "effective_date": str(data.get("effective_date") or "").strip(),
-        "expiry_date": str(data.get("expiry_date") or "").strip(),
+        "quote_or_policy_ref": str(data.get("quote_or_policy_ref") or data.get("quote_reference") or "").strip(),
+        "quote_reference": str(data.get("quote_or_policy_ref") or data.get("quote_reference") or "").strip(),
+        "quotation_date": str(data.get("quotation_date") or "").strip(),
+        "policy_term_start": str(data.get("policy_term_start") or data.get("effective_date") or "").strip(),
+        "policy_term_end": str(data.get("policy_term_end") or data.get("expiry_date") or "").strip(),
+        "effective_date": str(data.get("policy_term_start") or data.get("effective_date") or "").strip(),
+        "expiry_date": str(data.get("policy_term_end") or data.get("expiry_date") or "").strip(),
         "coverage_sections": coverage_sections,
         "payment_summary": {
-            "policy_premium": _fmt_money(prem_num) if prem_num > 0 else str(pay.get("policy_premium") or "Per Quote"),
-            "underwriter_fee": _fmt_money(uw_fee_num) if uw_fee_num > 0 else "",
-            "brokerage_fee": _fmt_money(broker_fee_num) if broker_fee_num > 0 else "",
-            "taxes": _fmt_money(tax_num) if tax_num > 0 else "",
-            "total_annual_cost": _fmt_money(total_num) if total_num > 0 else str(pay.get("policy_premium") or "Per Quote"),
+            "policy_premium": fmt_currency(prem_num) if prem_num > 0 else str(pay.get("policy_premium") or "Per Quote"),
+            "underwriter_fee": fmt_currency(uw_fee_num) if uw_fee_num > 0 else "",
+            "brokerage_fee": fmt_currency(broker_fee_num) if broker_fee_num > 0 else "",
+            "taxes": fmt_currency(tax_num) if tax_num > 0 else "",
+            "total_annual_cost": fmt_currency(total_num) if total_num > 0 else str(pay.get("policy_premium") or "Per Quote"),
             "minimum_retained_premium": str(pay.get("minimum_retained_premium") or "").strip(),
         },
-        "conditions": [str(x).strip() for x in (data.get("conditions") or []) if str(x).strip()][:14],
-        "notable_exclusions": [str(x).strip() for x in (data.get("notable_exclusions") or []) if str(x).strip()][:18],
-        "subjectivities": [str(x).strip() for x in (data.get("subjectivities") or []) if str(x).strip()][:12],
-        "recommended_coverages": [str(x).strip() for x in (data.get("recommended_coverages") or []) if str(x).strip()][:8],
+        "conditions": [str(x).strip() for x in (data.get("conditions") or []) if str(x).strip()],
+        "notable_exclusions": [str(x).strip() for x in (data.get("notable_exclusions") or []) if str(x).strip()],
+        "subjectivities": [str(x).strip() for x in (data.get("subjectivities") or []) if str(x).strip()],
+        "recommended_coverages": [str(x).strip() for x in (data.get("recommended_coverages") or []) if str(x).strip()],
+        "broker_review_flags": parsed_flags,
         "model_used": model_used,
     }
+
+    # Run mandatory deterministic Python validation & reconciliation gate
+    return validate_and_reconcile_proposal(
+        proposal_data=normalized,
+        declarations_form_codes=form_codes,
+        quote_filename=quote_filename,
+    )
 
 
 def generate_proposal_pdf(
@@ -355,21 +361,40 @@ def generate_proposal_pdf(
     broker_name: str = "Kevin Day",
     broker_email: str = "kevin@oceanfallsinsurance.com",
     quote_filename: Optional[str] = None,
+    mode: Optional[str] = None,
     review_only: bool = False,
 ) -> bytes:
     """
-    Render an executive, multi-page Proposed Summary of Coverage & Instructions to Bind PDF
-    matching the exact visual identity of Ocean Falls' Statement of Values, with native
-    fillable AcroForm fields on the Instructions to Bind page.
+    Render an executive, multi-page Proposed Summary of Coverage PDF using ReportLab
+    wrapping `Paragraph` + `Table` flowables so metadata grids and section banners
+    NEVER clip or truncate.
+
+    Modes:
+    - `review_draft` (or `review_only=True`): Shows `DRAFT FOR REVIEW ONLY` badge,
+      omits Instructions to Bind / signature page, omits page Initials boxes, and shows
+      a clean draft footer.
+    - `bind_ready` (default when `review_only=False`): Clean final header, page Initials
+      boxes, and dedicated fillable AcroForm `Instructions to Bind Coverage` final page.
     """
+    effective_mode = (mode or ("review_draft" if review_only else "bind_ready")).strip().lower()
+    is_review_draft = effective_mode == "review_draft"
+
+    # Always run deterministic scrubber/reconciler defensively right before rendering
+    safe_data = validate_and_reconcile_proposal(
+        proposal_data=proposal_data,
+        quote_filename=quote_filename,
+    )
+
     buf = io.BytesIO()
-    width, height = letter  # 612 x 792 pt (Portrait US Letter)
+    width, height = letter  # 612 x 792 pt
     c = canvas.Canvas(buf, pagesize=(width, height))
-    named_insured = proposal_data.get("named_insured") or "Named Insured"
-    c.setTitle(f"{agency_name} - Proposed Summary of Coverage - {named_insured}")
+
+    # Canonical Named Insured used identically across every header, banner, and footer
+    canonical_insured = canonicalize_named_insured(safe_data.get("named_insured"))
+    c.setTitle(f"{agency_name} - Proposed Summary of Coverage - {canonical_insured}")
     c.setAuthor(agency_name)
 
-    # Executive Color Palette (matches Ocean Falls Statement of Values & TwinFlow Executive Light)
+    # Executive Color Palette
     NAVY = colors.HexColor("#0F172A")
     BRAND_BLUE = colors.HexColor("#1D4ED8")
     ACCENT_BLUE = colors.HexColor("#2563EB")
@@ -384,244 +409,254 @@ def generate_proposal_pdf(
     WARN_TEXT = colors.HexColor("#991B1B")
     FIELD_FILL = colors.HexColor("#FFFFFF")
 
-    margin = 38
-    content_w = width - 2 * margin  # 536 pt
-    footer_y = 40
+    # Shared ReportLab Paragraph Styles (wrapping, zero clipping)
+    style_meta_lbl = ParagraphStyle("meta_lbl", fontName="Helvetica-Bold", fontSize=6.8, leading=8.5, textColor=MUTED)
+    style_meta_val_bold = ParagraphStyle("meta_val_b", fontName="Helvetica-Bold", fontSize=8.6, leading=11.0, textColor=NAVY)
+    style_meta_val = ParagraphStyle("meta_val", fontName="Helvetica", fontSize=8.2, leading=10.5, textColor=SLATE)
+    style_meta_loc = ParagraphStyle("meta_loc", fontName="Helvetica", fontSize=8.0, leading=10.2, textColor=BRAND_BLUE)
+    style_sec_hdr = ParagraphStyle("sec_hdr", fontName="Helvetica-Bold", fontSize=7.6, leading=9.6, textColor=colors.white)
+    style_sec_col_r = ParagraphStyle("sec_col_r", fontName="Helvetica-Bold", fontSize=7.2, leading=9.2, textColor=colors.white, alignment=TA_RIGHT)
+    style_cell_cov = ParagraphStyle("cell_cov", fontName="Helvetica", fontSize=8.0, leading=10.2, textColor=NAVY, alignment=TA_LEFT)
+    style_cell_r = ParagraphStyle("cell_r", fontName="Helvetica", fontSize=7.8, leading=10.0, textColor=SLATE, alignment=TA_RIGHT)
+    style_cell_lim = ParagraphStyle("cell_lim", fontName="Helvetica-Bold", fontSize=7.9, leading=10.0, textColor=NAVY, alignment=TA_RIGHT)
+
+    margin = 36
+    content_w = width - 2 * margin  # 540 pt
+    footer_y = 38
     page_num = 1
 
-    def _draw_page_chrome(pnum: int, subtitle_right: str = "PROPOSED SUMMARY OF COVERAGE"):
-        # Top navy + royal-blue bars
+    def _draw_table(tbl: Table, top_y: float) -> float:
+        """Measure and draw a ReportLab Table starting at `top_y`, returning new bottom y."""
+        _w, h = tbl.wrapOn(c, content_w, height)
+        tbl.drawOn(c, margin, top_y - h)
+        return top_y - h
+
+    def _draw_page_chrome(pnum: int, subtitle_right: str = "PROPOSED SUMMARY OF COVERAGE") -> float:
         c.setFillColor(NAVY)
         c.rect(0, height - 10, width, 10, stroke=0, fill=1)
         c.setFillColor(ACCENT_BLUE)
         c.rect(0, height - 13, width, 3, stroke=0, fill=1)
 
-        # Header
-        htop = height - 38
-        c.setFillColor(NAVY)
-        c.setFont("Helvetica-Bold", 11.2)
-        c.drawString(margin, htop, agency_name.upper())
-        c.setFillColor(MUTED)
-        c.setFont("Helvetica", 7.6)
-        c.drawString(margin, htop - 11.5, agency_subtitle)
-
-        c.setFillColor(BRAND_BLUE)
-        c.setFont("Helvetica-Bold", 10.8)
-        c.drawRightString(width - margin, htop, subtitle_right)
-        c.setFillColor(WARN_TEXT if review_only else SLATE)
-        c.setFont("Helvetica-Bold" if review_only else "Helvetica", 7.6)
-        right_sub = (
-            f"DRAFT FOR REVIEW ONLY  |  {named_insured[:38]}"
-            if review_only
-            else f"Prepared for: {named_insured[:52]}"
+        # Top Header rendered as a 2-column wrapping Table so left/right titles NEVER collide
+        right_sub_text = (
+            f"<b>DRAFT FOR REVIEW ONLY</b>  |  {xml_escape(canonical_insured)}"
+            if is_review_draft
+            else f"Prepared for: {xml_escape(canonical_insured)}"
         )
-        c.drawRightString(width - margin, htop - 11.5, right_sub)
+        hdr_left = Paragraph(
+            f"<font name='Helvetica-Bold' size='11' color='#0F172A'>{xml_escape(agency_name.upper())}</font><br/>"
+            f"<font name='Helvetica' size='7.5' color='#64748B'>{xml_escape(agency_subtitle)}</font>",
+            ParagraphStyle("hdr_l", leading=12.5),
+        )
+        hdr_right = Paragraph(
+            f"<font name='Helvetica-Bold' size='10.5' color='#1D4ED8'>{xml_escape(subtitle_right)}</font><br/>"
+            f"<font name='Helvetica' size='7.5' color='{'#991B1B' if is_review_draft else '#475569'}'>{right_sub_text}</font>",
+            ParagraphStyle("hdr_r", leading=12.5, alignment=TA_RIGHT),
+        )
+        hdr_tbl = Table([[hdr_left, hdr_right]], colWidths=[content_w * 0.54, content_w * 0.46])
+        hdr_tbl.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LINEBELOW", (0, 0), (-1, 0), 0.75, BORDER),
+        ]))
+        bottom_hdr = _draw_table(hdr_tbl, height - 22)
 
-        c.setStrokeColor(BORDER)
-        c.setLineWidth(0.75)
-        c.line(margin, htop - 19, width - margin, htop - 19)
-
-        # Footer with Initials Box
+        # Footer (clean draft notice in review_draft; page Initials box only in bind_ready)
         c.setStrokeColor(BORDER)
         c.setLineWidth(0.6)
-        c.line(margin, footer_y + 12, width - margin - 54, footer_y + 12)
+        line_right = width - margin if is_review_draft else width - margin - 54
+        c.line(margin, footer_y + 12, line_right, footer_y + 12)
         c.setFillColor(MUTED)
-        c.setFont("Helvetica", 7.3)
-        c.drawString(margin, footer_y, f"{agency_name}  |  Prepared by {broker_name} ({broker_email})  |  Page {pnum}")
+        c.setFont("Helvetica", 7.2)
+        if is_review_draft:
+            c.drawString(
+                margin,
+                footer_y,
+                f"Draft for review only — no signature required until coverage options are finalized  |  {canonical_insured}  |  Page {pnum}",
+            )
+        else:
+            c.drawString(
+                margin,
+                footer_y,
+                f"{agency_name}  |  {canonical_insured}  |  Prepared by {broker_name} ({broker_email})  |  Page {pnum}",
+            )
+            c.setStrokeColor(SLATE)
+            c.setLineWidth(0.7)
+            c.rect(width - margin - 46, footer_y - 2, 46, 20, stroke=1, fill=0)
+            c.setFillColor(MUTED)
+            c.setFont("Helvetica", 6.8)
+            c.drawCentredString(width - margin - 23, footer_y - 10, "Initials")
 
-        # Initials box bottom right
-        c.setStrokeColor(SLATE)
-        c.setLineWidth(0.7)
-        c.rect(width - margin - 46, footer_y - 2, 46, 20, stroke=1, fill=0)
-        c.setFillColor(MUTED)
-        c.setFont("Helvetica", 6.8)
-        c.drawCentredString(width - margin - 23, footer_y - 10, "Initials")
+        return bottom_hdr - 10
 
-        return htop - 30
-
-    def _new_page(subtitle_right: str = "PROPOSED SUMMARY OF COVERAGE"):
+    def _new_page(subtitle_right: str = "PROPOSED SUMMARY OF COVERAGE") -> float:
         nonlocal page_num
         c.showPage()
         page_num += 1
         return _draw_page_chrome(page_num, subtitle_right)
 
-    # ── PAGE 1: Account Summary + Dynamic Coverage Tables ──────────────────────
+    # ── PAGE 1: Account & Policy Metadata Grid (Wrapping Table — Zero Clipping) ─
     y = _draw_page_chrome(page_num, "PROPOSED SUMMARY OF COVERAGE")
 
-    # Account & Policy Info Card
-    eff = proposal_data.get("effective_date") or "TBD"
-    exp = proposal_data.get("expiry_date") or "TBD"
-    carrier = proposal_data.get("carrier_name") or "Commercial Insurer"
-    qref = proposal_data.get("quote_reference") or "Per Carrier Quote"
-    occ = proposal_data.get("occupancy") or "Commercial Operations"
-    addr = proposal_data.get("mailing_address") or ""
-    locs = proposal_data.get("locations") or []
+    eff = safe_data.get("policy_term_start") or safe_data.get("effective_date") or "TBD"
+    exp = safe_data.get("policy_term_end") or safe_data.get("expiry_date") or "TBD"
+    term_str = f"{eff} – {exp}" if (eff != "TBD" or exp != "TBD") else "TBD"
+    carrier = safe_data.get("carrier_name") or "Commercial Insurer"
+    qref = safe_data.get("quote_or_policy_ref") or safe_data.get("quote_reference") or "Per Quote"
+    occ = safe_data.get("occupancy") or "Commercial Operations"
+    addr = safe_data.get("mailing_address") or ""
+    locs = safe_data.get("locations") or []
 
-    addr_lines = _wrap_text(c, addr, "Helvetica", 8.5, 250) if addr else []
-    loc_lines: List[str] = []
-    for loc in locs[:3]:
-        loc_lines.extend(_wrap_text(c, loc, "Helvetica", 8.2, content_w - 24))
+    insured_cell = [
+        Paragraph("NAMED INSURED &amp; MAILING ADDRESS", style_meta_lbl),
+        Paragraph(xml_escape(canonical_insured), style_meta_val_bold),
+    ]
+    if addr:
+        insured_cell.append(Paragraph(xml_escape(addr), style_meta_val))
 
-    card_h = 68 + max(0, len(addr_lines) - 1) * 10 + (len(loc_lines) * 10 + 16 if loc_lines else 0)
-    card_bottom = y - card_h
-    c.setFillColor(LIGHT_BG)
-    c.setStrokeColor(BORDER)
-    c.setLineWidth(0.8)
-    c.roundRect(margin, card_bottom, content_w, card_h, 5, stroke=1, fill=1)
+    term_cell = [
+        Paragraph("PROPOSED POLICY TERM", style_meta_lbl),
+        Paragraph(xml_escape(term_str), style_meta_val_bold),
+    ]
+    carrier_cell = [
+        Paragraph("INSURER / MGA", style_meta_lbl),
+        Paragraph(xml_escape(carrier), style_meta_val_bold),
+    ]
+    occ_cell = [
+        Paragraph("OCCUPANCY / OPERATIONS", style_meta_lbl),
+        Paragraph(xml_escape(occ), style_meta_val),
+    ]
+    ref_cell = [
+        Paragraph("QUOTE / POLICY REF", style_meta_lbl),
+        Paragraph(xml_escape(qref), style_meta_val_bold),
+    ]
 
-    # Left column: Named Insured & Address
-    ly = y - 14
-    c.setFillColor(MUTED)
-    c.setFont("Helvetica-Bold", 7.0)
-    c.drawString(margin + 12, ly, "NAMED INSURED & MAILING ADDRESS")
-    ly -= 12
-    c.setFillColor(NAVY)
-    c.setFont("Helvetica-Bold", 10.0)
-    c.drawString(margin + 12, ly, named_insured[:60])
-    ly -= 11
-    c.setFillColor(SLATE)
-    c.setFont("Helvetica", 8.3)
-    for al in addr_lines[:2]:
-        c.drawString(margin + 12, ly, al)
-        ly -= 10
+    meta_rows: List[List[Any]] = [
+        [insured_cell, term_cell, carrier_cell],
+        ["", occ_cell, ref_cell],
+    ]
+    meta_styles = [
+        ("BACKGROUND", (0, 0), (-1, -1), LIGHT_BG),
+        ("BOX", (0, 0), (-1, -1), 0.8, BORDER),
+        ("SPAN", (0, 0), (0, 1)),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]
+    if locs:
+        loc_flow = [Paragraph("LOCATION(S) OF RISK", style_meta_lbl)] + [
+            Paragraph(xml_escape(loc), style_meta_loc) for loc in locs[:4]
+        ]
+        meta_rows.append([loc_flow, "", ""])
+        meta_styles.extend([
+            ("SPAN", (0, 2), (2, 2)),
+            ("LINEABOVE", (0, 2), (2, 2), 0.5, colors.HexColor("#E2E8F0")),
+        ])
 
-    # Right column: Period, Carrier, Occupancy
-    rx = margin + 276
-    ry = y - 14
-    c.setFillColor(MUTED)
-    c.setFont("Helvetica-Bold", 7.0)
-    c.drawString(rx, ry, "PROPOSED POLICY TERM")
-    c.drawString(rx + 142, ry, "INSURER / MGA")
-    ry -= 11
-    c.setFillColor(NAVY)
-    c.setFont("Helvetica-Bold", 8.1)
-    c.drawString(rx, ry, f"{eff} to {exp}"[:34])
-    c.drawString(rx + 142, ry, carrier[:24])
-    ry -= 15
-    c.setFillColor(MUTED)
-    c.setFont("Helvetica-Bold", 7.0)
-    c.drawString(rx, ry, "OCCUPANCY / OPERATIONS")
-    c.drawString(rx + 142, ry, "QUOTE / POLICY REF")
-    ry -= 11
-    c.setFillColor(SLATE)
-    c.setFont("Helvetica", 8.1)
-    c.drawString(rx, ry, occ[:28])
-    c.drawString(rx + 142, ry, qref[:24])
-
-    # Locations strip inside bottom of card
-    if loc_lines:
-        loc_y = card_bottom + len(loc_lines) * 10 + 7
-        c.setStrokeColor(colors.HexColor("#E2E8F0"))
-        c.setLineWidth(0.5)
-        c.line(margin + 10, loc_y + 9, width - margin - 10, loc_y + 9)
-        c.setFillColor(MUTED)
-        c.setFont("Helvetica-Bold", 7.0)
-        c.drawString(margin + 12, loc_y, "LOCATION(S) OF RISK:")
-        loc_y -= 10
-        c.setFillColor(BRAND_BLUE)
-        c.setFont("Helvetica", 8.1)
-        for ll in loc_lines:
-            c.drawString(margin + 12, loc_y, ll)
-            loc_y -= 10
-
-    y = card_bottom - 14
+    meta_tbl = Table(meta_rows, colWidths=[246, 154, 140])
+    meta_tbl.setStyle(TableStyle(meta_styles))
+    y = _draw_table(meta_tbl, y) - 10
 
     # Intro note
     c.setFillColor(SLATE)
-    c.setFont("Helvetica-Oblique", 7.8)
+    c.setFont("Helvetica-Oblique", 7.6)
     c.drawCentredString(
         width / 2,
         y,
         "Insurance is provided subject to the Declarations, Terms, Conditions, and Riders of the policy for which a specific limit is shown below.",
     )
-    y -= 14
+    y -= 12
 
-    # ── Dynamic Coverage Tables ────────────────────────────────────────────────
-    col_cov = 266
-    col_ded = 88
-    col_lim = 102
-    col_prem = 80  # sum = 536 pt
+    # ── Dynamic Coverage Schedule Tables (Wrapping Banners — Zero Truncation) ──
+    col_widths = [268, 92, 108, 72]  # sum = 540 pt
 
-    sections = proposal_data.get("coverage_sections") or []
+    def _build_section_banner(title_text: str) -> Table:
+        banner_tbl = Table(
+            [
+                [Paragraph(xml_escape(title_text), style_sec_hdr), "", "", ""],
+                [
+                    Paragraph("COVERAGE / ENDORSEMENT", style_sec_hdr),
+                    Paragraph("DEDUCTIBLE", style_sec_col_r),
+                    Paragraph("LIMIT", style_sec_col_r),
+                    Paragraph("PREMIUM", style_sec_col_r),
+                ],
+            ],
+            colWidths=col_widths,
+        )
+        banner_tbl.setStyle(TableStyle([
+            ("SPAN", (0, 0), (3, 0)),
+            ("BACKGROUND", (0, 0), (3, 0), NAVY),
+            ("BACKGROUND", (0, 1), (3, 1), colors.HexColor("#1E3A5F")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (0, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (3, 0), 5),
+            ("BOTTOMPADDING", (0, 0), (3, 0), 5),
+            ("TOPPADDING", (0, 1), (3, 1), 3.5),
+            ("BOTTOMPADDING", (0, 1), (3, 1), 3.5),
+        ]))
+        return banner_tbl
+
+    def _build_coverage_row(it: Dict[str, Any], bg_color) -> Table:
+        row_tbl = Table(
+            [[
+                Paragraph(xml_escape(str(it.get("coverage") or "")), style_cell_cov),
+                Paragraph(xml_escape(str(it.get("deductible") or "—")), style_cell_r),
+                Paragraph(xml_escape(str(it.get("limit") or "Included")), style_cell_lim),
+                Paragraph(xml_escape(str(it.get("premium") or "Included")), style_cell_r),
+            ]],
+            colWidths=col_widths,
+        )
+        row_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), bg_color),
+            ("BOX", (0, 0), (-1, -1), 0.45, colors.HexColor("#E2E8F0")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (0, 0), 8),
+            ("LEFTPADDING", (1, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        return row_tbl
+
+    sections = safe_data.get("coverage_sections") or []
     for sec in sections:
         sec_title = str(sec.get("section_title") or "COVERAGE SCHEDULE").upper()
         items = sec.get("items") or []
         if not items:
             continue
 
-        # Need room for section header + at least 2 rows
-        if y < footer_y + 88:
+        banner_tbl = _build_section_banner(sec_title)
+        _bw, banner_h = banner_tbl.wrapOn(c, content_w, height)
+        first_row_tbl = _build_coverage_row(items[0], colors.white)
+        _rw, first_row_h = first_row_tbl.wrapOn(c, content_w, height)
+
+        if y - (banner_h + first_row_h) < footer_y + 28:
             y = _new_page("PROPOSED SUMMARY OF COVERAGE")
 
-        # Section Table Header Bar
-        bar_h = 20
-        c.setFillColor(NAVY)
-        c.rect(margin, y - bar_h, content_w, bar_h, stroke=0, fill=1)
-        c.setFillColor(colors.white)
-        c.setFont("Helvetica-Bold", 7.5)
-        c.drawString(margin + 8, y - 13, sec_title[:48])
-        c.drawRightString(margin + col_cov + col_ded - 6, y - 13, "DEDUCTIBLE")
-        c.drawRightString(margin + col_cov + col_ded + col_lim - 6, y - 13, "LIMIT")
-        c.drawRightString(margin + content_w - 8, y - 13, "PREMIUM")
-        y -= bar_h
+        y = _draw_table(banner_tbl, y)
 
         for r_idx, it in enumerate(items):
-            cov_lines = _wrap_text(c, it.get("coverage") or "", "Helvetica", 8.2, col_cov - 14) or [""]
-            ded_lines = _wrap_text(c, it.get("deductible") or "—", "Helvetica", 8.0, col_ded - 8) or ["—"]
-            lim_lines = _wrap_text(c, it.get("limit") or "Included", "Helvetica-Bold", 8.1, col_lim - 8) or ["Included"]
-            max_lines = max(len(cov_lines), len(ded_lines), len(lim_lines))
-            row_h = max(17, max_lines * 10 + 7)
+            bg_c = colors.white if r_idx % 2 == 0 else LIGHT_BG
+            row_tbl = _build_coverage_row(it, bg_c)
+            _w, row_h = row_tbl.wrapOn(c, content_w, height)
 
-            if y - row_h < footer_y + 34:
+            if y - row_h < footer_y + 28:
                 y = _new_page("PROPOSED SUMMARY OF COVERAGE")
-                # Repeat section header cleanly on new page
-                c.setFillColor(NAVY)
-                c.rect(margin, y - bar_h, content_w, bar_h, stroke=0, fill=1)
-                c.setFillColor(colors.white)
-                c.setFont("Helvetica-Bold", 7.5)
-                c.drawString(margin + 8, y - 13, f"{sec_title[:42]} (CONT.)")
-                c.drawRightString(margin + col_cov + col_ded - 6, y - 13, "DEDUCTIBLE")
-                c.drawRightString(margin + col_cov + col_ded + col_lim - 6, y - 13, "LIMIT")
-                c.drawRightString(margin + content_w - 8, y - 13, "PREMIUM")
-                y -= bar_h
+                cont_banner = _build_section_banner(f"{sec_title} (CONT.)")
+                y = _draw_table(cont_banner, y)
 
-            row_bottom = y - row_h
-            c.setFillColor(colors.white if r_idx % 2 == 0 else LIGHT_BG)
-            c.setStrokeColor(colors.HexColor("#E2E8F0"))
-            c.setLineWidth(0.5)
-            c.rect(margin, row_bottom, content_w, row_h, stroke=1, fill=1)
+            y = _draw_table(row_tbl, y)
 
-            ty = y - 11
-            c.setFillColor(NAVY)
-            c.setFont("Helvetica", 8.2)
-            for ln in cov_lines:
-                c.drawString(margin + 8, ty, ln)
-                ty -= 10
-
-            ty = y - 11
-            c.setFillColor(SLATE)
-            c.setFont("Helvetica", 8.0)
-            for ln in ded_lines:
-                c.drawRightString(margin + col_cov + col_ded - 6, ty, ln)
-                ty -= 10
-
-            ty = y - 11
-            c.setFillColor(NAVY)
-            c.setFont("Helvetica-Bold", 8.1)
-            for ln in lim_lines:
-                c.drawRightString(margin + col_cov + col_ded + col_lim - 6, ty, ln)
-                ty -= 10
-
-            c.setFillColor(SLATE)
-            c.setFont("Helvetica", 8.0)
-            c.drawRightString(margin + content_w - 8, y - 11, str(it.get("premium") or "Included")[:16])
-
-            y = row_bottom
-
-        y -= 12
+        y -= 10
 
     # ── Payment Summary Card ───────────────────────────────────────────────────
-    pay = proposal_data.get("payment_summary") or {}
+    pay = safe_data.get("payment_summary") or {}
     pay_rows = [("Annual Policy Premium", pay.get("policy_premium") or "Per Quote")]
     if pay.get("underwriter_fee"):
         pay_rows.append(("Underwriter / Policy Fee (100% Minimum & Retained)", pay["underwriter_fee"]))
@@ -633,7 +668,7 @@ def generate_proposal_pdf(
         pay_rows.append(("Minimum Retained Premium (Non-Refundable)", pay["minimum_retained_premium"]))
 
     pay_card_h = 46 + len(pay_rows) * 14
-    if y - pay_card_h < footer_y + 34:
+    if y - pay_card_h < footer_y + 28:
         y = _new_page("PROPOSED SUMMARY OF COVERAGE")
 
     pay_bottom = y - pay_card_h
@@ -650,10 +685,10 @@ def generate_proposal_pdf(
 
     for label, val in pay_rows:
         c.setFillColor(SLATE)
-        c.setFont("Helvetica", 8.4)
+        c.setFont("Helvetica", 8.3)
         c.drawString(margin + 12, py, label)
         c.setFillColor(NAVY)
-        c.setFont("Helvetica-Bold", 8.6)
+        c.setFont("Helvetica-Bold", 8.5)
         c.drawRightString(width - margin - 12, py, str(val))
         py -= 14
 
@@ -661,13 +696,17 @@ def generate_proposal_pdf(
     c.setLineWidth(0.8)
     c.line(margin + 12, pay_bottom + 22, width - margin - 12, pay_bottom + 22)
     c.setFillColor(NAVY)
-    c.setFont("Helvetica-Bold", 10.0)
+    c.setFont("Helvetica-Bold", 9.8)
     c.drawString(margin + 12, pay_bottom + 8, "TOTAL ANNUAL PREMIUM & FEES")
     c.setFillColor(BRAND_BLUE)
-    c.setFont("Helvetica-Bold", 11.0)
-    c.drawRightString(width - margin - 12, pay_bottom + 8, str(pay.get("total_annual_cost") or pay.get("policy_premium") or "Per Quote"))
+    c.setFont("Helvetica-Bold", 10.8)
+    c.drawRightString(
+        width - margin - 12,
+        pay_bottom + 8,
+        str(pay.get("total_annual_cost") or pay.get("policy_premium") or "Per Quote"),
+    )
 
-    y = pay_bottom - 16
+    y = pay_bottom - 14
 
     # ── Conditions, Exclusions, Subjectivities, Recommendations ────────────────
     def _draw_bullet_card(title: str, items_list: List[str], accent=NAVY, bg=LIGHT_BG, bdr=BORDER):
@@ -677,13 +716,40 @@ def generate_proposal_pdf(
         wrapped_bullets: List[List[str]] = []
         total_lines = 0
         for item in items_list:
-            lines = _wrap_text(c, item, "Helvetica", 8.0, content_w - 30)
+            lines = _wrap_text(c, item, "Helvetica", 7.9, content_w - 30)
             if lines:
                 wrapped_bullets.append(lines)
                 total_lines += len(lines)
-        box_h = 24 + total_lines * 10.5 + len(wrapped_bullets) * 2
-        if y - box_h < footer_y + 34:
+        box_h = 24 + total_lines * 10.2 + len(wrapped_bullets) * 2
+        if y - box_h < footer_y + 28:
             y = _new_page("TERMS, EXCLUSIONS & SUBJECTIVITIES")
+
+        # If a single card is taller than a full page, split gracefully
+        if box_h > (height - 150):
+            # Render title + items sequentially across page breaks
+            c.setFillColor(accent)
+            c.setFont("Helvetica-Bold", 8.3)
+            c.drawString(margin + 4, y - 10, title)
+            y -= 20
+            c.setFillColor(SLATE)
+            c.setFont("Helvetica", 7.9)
+            for lines in wrapped_bullets:
+                need_h = len(lines) * 10.2 + 4
+                if y - need_h < footer_y + 28:
+                    y = _new_page("TERMS, EXCLUSIONS & SUBJECTIVITIES")
+                    c.setFillColor(accent)
+                    c.setFont("Helvetica-Bold", 8.3)
+                    c.drawString(margin + 4, y - 10, f"{title} (CONT.)")
+                    y -= 20
+                    c.setFillColor(SLATE)
+                    c.setFont("Helvetica", 7.9)
+                c.drawString(margin + 8, y, "•")
+                for ln in lines:
+                    c.drawString(margin + 17, y, ln)
+                    y -= 10.2
+                y -= 2
+            y -= 8
+            return
 
         box_bottom = y - box_h
         c.setFillColor(bg)
@@ -693,40 +759,57 @@ def generate_proposal_pdf(
 
         by = y - 14
         c.setFillColor(accent)
-        c.setFont("Helvetica-Bold", 8.3)
+        c.setFont("Helvetica-Bold", 8.2)
         c.drawString(margin + 12, by, title)
         by -= 13
 
         c.setFillColor(SLATE)
-        c.setFont("Helvetica", 8.0)
+        c.setFont("Helvetica", 7.9)
         for lines in wrapped_bullets:
             c.drawString(margin + 12, by, "•")
-            for idx_l, ln in enumerate(lines):
+            for ln in lines:
                 c.drawString(margin + 21, by, ln)
-                by -= 10.5
+                by -= 10.2
             by -= 2
 
-        y = box_bottom - 12
+        y = box_bottom - 10
 
-    _draw_bullet_card("KEY POLICY CONDITIONS & WARRANTIES", proposal_data.get("conditions") or [], accent=NAVY)
-    _draw_bullet_card("NOTABLE EXCLUSIONS", proposal_data.get("notable_exclusions") or [], accent=WARN_TEXT, bg=colors.HexColor("#FFFBFB"), bdr=WARN_BORDER)
-    _draw_bullet_card("SUBJECT TO (REQUIRED TO BIND COVERAGE)", proposal_data.get("subjectivities") or [], accent=BRAND_BLUE, bg=SOFT_BLUE_BG, bdr=SOFT_BLUE_BORDER)
-    _draw_bullet_card("RECOMMENDED ADDITIONAL COVERAGES TO CONSIDER", proposal_data.get("recommended_coverages") or [], accent=NAVY)
+    _draw_bullet_card("KEY POLICY CONDITIONS & WARRANTIES", safe_data.get("conditions") or [], accent=NAVY)
+    _draw_bullet_card(
+        "NOTABLE EXCLUSIONS",
+        safe_data.get("notable_exclusions") or [],
+        accent=WARN_TEXT,
+        bg=colors.HexColor("#FFFBFB"),
+        bdr=WARN_BORDER,
+    )
+    _draw_bullet_card(
+        "SUBJECT TO (REQUIRED TO BIND COVERAGE)",
+        safe_data.get("subjectivities") or [],
+        accent=BRAND_BLUE,
+        bg=SOFT_BLUE_BG,
+        bdr=SOFT_BLUE_BORDER,
+    )
+    _draw_bullet_card(
+        "RECOMMENDED ADDITIONAL COVERAGES TO CONSIDER",
+        safe_data.get("recommended_coverages") or [],
+        accent=NAVY,
+    )
 
-    # If Review Copy Only, add clean review footer note and skip the Instructions to Bind signing page
-    if review_only:
+    # Review Draft mode stops cleanly before Instructions to Bind / Electronic Signature
+    if is_review_draft:
         if quote_filename:
             c.setFillColor(MUTED)
-            c.setFont("Helvetica-Oblique", 7.6)
+            c.setFont("Helvetica-Oblique", 7.5)
+            note_y = max(footer_y + 20, y - 4)
             c.drawString(
                 margin,
-                max(footer_y + 22, y - 6),
-                f"Draft for review only (no binding signature required yet). Prepared {datetime.now().strftime('%b %d, %Y')} from: {quote_filename[:72]}",
+                note_y,
+                f"Prepared {datetime.now().strftime('%b %d, %Y')} from carrier quote: {quote_filename[:78]}",
             )
         c.save()
         return buf.getvalue()
 
-    # ── FINAL PAGE: Instructions to Bind Coverage (Native Fillable AcroForm) ───
+    # ── FINAL PAGE (bind_ready ONLY): Instructions to Bind Coverage ────────────
     y = _new_page("INSTRUCTIONS TO BIND COVERAGE")
 
     c.setFillColor(BRAND_BLUE)
@@ -760,7 +843,6 @@ def generate_proposal_pdf(
 
     y -= 10
 
-    # Protective E&O Valuation & Duty of Disclosure Box
     eo_p1 = (
         f"VALUATION DISCLAIMER: In assessing the type and amount of insurance necessary to satisfy your requirements, {agency_name}, "
         "its affiliates, agents, and brokers have relied solely upon information provided by you as to the type, use, and value of the "
@@ -802,17 +884,21 @@ def generate_proposal_pdf(
     c.roundRect(margin, y - 34, content_w, 34, 5, stroke=1, fill=1)
     c.setFillColor(NAVY)
     c.setFont("Helvetica-Bold", 8.5)
-    c.drawString(margin + 12, y - 14, f"Named Insured: {named_insured[:55]}")
+    c.drawString(margin + 12, y - 14, f"Named Insured: {canonical_insured[:55]}")
     c.setFillColor(SLATE)
     c.setFont("Helvetica", 8.2)
-    c.drawString(margin + 12, y - 26, f"Carrier: {carrier}   |   Term: {eff} to {exp}")
+    c.drawString(margin + 12, y - 26, f"Carrier: {carrier}   |   Term: {term_str}")
     c.setFillColor(BRAND_BLUE)
     c.setFont("Helvetica-Bold", 9.5)
-    c.drawRightString(width - margin - 12, y - 21, f"Total: {pay.get('total_annual_cost') or pay.get('policy_premium') or 'Per Quote'}")
+    c.drawRightString(
+        width - margin - 12,
+        y - 21,
+        f"Total: {pay.get('total_annual_cost') or pay.get('policy_premium') or 'Per Quote'}",
+    )
 
     y -= 50
 
-    # ── Native Fillable AcroForm Signature Block ───────────────────────────────
+    # Native Fillable AcroForm Signature Block
     sig_card_h = 152
     sig_card_bottom = y - sig_card_h
     c.setFillColor(LIGHT_BG)
@@ -824,7 +910,6 @@ def generate_proposal_pdf(
     c.setFont("Helvetica-Bold", 9.0)
     c.drawString(margin + 14, y - 18, "AUTHORIZED BINDING INSTRUCTION & ELECTRONIC SIGNATURE")
 
-    # Signature Box
     c.setFillColor(MUTED)
     c.setFont("Helvetica-Bold", 7.3)
     c.drawString(margin + 14, y - 34, "SIGNATURE OF APPLICANT (ON BEHALF OF NAMED INSURED)")
@@ -844,7 +929,6 @@ def generate_proposal_pdf(
         textColor=NAVY,
     )
 
-    # Date Signed Box (right of signature)
     c.setFillColor(MUTED)
     c.setFont("Helvetica-Bold", 7.3)
     c.drawString(margin + 316, y - 34, "DATE SIGNED")
@@ -853,7 +937,7 @@ def generate_proposal_pdf(
         tooltip="Date Signed",
         x=margin + 316,
         y=y - 60,
-        width=206,
+        width=210,
         height=22,
         value="",
         fontName="Helvetica",
@@ -864,7 +948,6 @@ def generate_proposal_pdf(
         textColor=NAVY,
     )
 
-    # Printed Name + Position Row
     c.setFillColor(MUTED)
     c.setFont("Helvetica-Bold", 7.3)
     c.drawString(margin + 14, y - 100, "PLEASE PRINT NAME")
@@ -872,6 +955,25 @@ def generate_proposal_pdf(
         name="Printed_Name",
         tooltip="Please print name here",
         x=margin + 14,
+        y=y - 124,
+        width=250,
+        height=20,
+        value="",
+        fontName="Helvetica",
+        fontSize=9,
+        borderWidth=0.6,
+        borderColor=BORDER,
+        fillColor=FIELD_FILL,
+        textColor=NAVY,
+    )
+
+    c.setFillColor(MUTED)
+    c.setFont("Helvetica-Bold", 7.3)
+    c.drawString(margin + 278, y - 100, "POSITION / TITLE")
+    c.acroForm.textfield(
+        name="Position",
+        tooltip="Position",
+        x=margin + 278,
         y=y - 124,
         width=248,
         height=20,
@@ -884,26 +986,6 @@ def generate_proposal_pdf(
         textColor=NAVY,
     )
 
-    c.setFillColor(MUTED)
-    c.setFont("Helvetica-Bold", 7.3)
-    c.drawString(margin + 276, y - 100, "POSITION / TITLE")
-    c.acroForm.textfield(
-        name="Position",
-        tooltip="Position",
-        x=margin + 276,
-        y=y - 124,
-        width=246,
-        height=20,
-        value="",
-        fontName="Helvetica",
-        fontSize=9,
-        borderWidth=0.6,
-        borderColor=BORDER,
-        fillColor=FIELD_FILL,
-        textColor=NAVY,
-    )
-
-    # Optional client notes line
     c.setFillColor(MUTED)
     c.setFont("Helvetica-Bold", 7.0)
     c.drawString(margin + 14, sig_card_bottom + 18, "OPTIONAL CLIENT NOTES / SPECIAL BINDING INSTRUCTIONS")
@@ -923,7 +1005,6 @@ def generate_proposal_pdf(
         textColor=NAVY,
     )
 
-    # Subtle source footnote below signature card
     if quote_filename:
         c.setFillColor(MUTED)
         c.setFont("Helvetica", 7.2)

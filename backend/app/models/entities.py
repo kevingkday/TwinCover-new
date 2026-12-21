@@ -333,6 +333,7 @@ class SignatureRequest(Base):
     prior_pdf_path = Column(String(500), nullable=True)
     fields_schema_json = Column(Text, nullable=False, default="[]")
     filled_values_json = Column(Text, nullable=True)
+    broker_review_flags_json = Column(Text, nullable=True)
     legal_notice_text = Column(Text, nullable=True)
     status = Column(String(50), nullable=False, default="draft", index=True)  # draft, sent, viewed, signed, voided, expired
     signed_pdf_path = Column(String(500), nullable=True)

@@ -16,6 +16,7 @@ import {
   Send,
   Trash2,
   AlertCircle,
+  AlertTriangle,
   List,
   FileCheck2,
   Search,
@@ -136,12 +137,16 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
         brokerage_fee: feeNum,
         custom_instructions: proposalCustomNotes.trim() || null,
         review_only: proposalReviewOnly,
+        mode: proposalReviewOnly ? 'review_draft' : 'bind_ready',
       });
       await loadTemplatesAndRequests();
       syncSelectedRequest(created);
       setEditorMode('pdf');
+      const flagCount = Array.isArray(created?.broker_review_flags) ? created.broker_review_flags.length : 0;
       setSuccessMsg(
-        'Generated Proposed Summary of Coverage & Instructions to Bind from the selected quote. Review below and click Copy Client Link or Email Client when ready.'
+        proposalReviewOnly
+          ? `Generated Draft for Review Only PDF (signature page omitted)${flagCount ? ` with ${flagCount} broker-only E&O review flag(s) shown below` : ''}.`
+          : `Generated Bind-Ready Proposed Summary of Coverage & Instructions to Bind${flagCount ? ` with ${flagCount} broker-only E&O review flag(s) shown below` : ''}. Review below and click Copy Client Link or Email Client when ready.`
       );
     } catch (err) {
       setError(err.message || 'Failed to generate Proposed Summary of Coverage.');
@@ -926,6 +931,87 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
               </button>
             </div>
           </div>
+
+          {Array.isArray(selectedReq.broker_review_flags) && selectedReq.broker_review_flags.length > 0 && (
+            <div
+              style={{
+                marginBottom: '14px',
+                padding: '12px 14px',
+                borderRadius: '10px',
+                background: '#FFFBEB',
+                border: '1px solid #FCD34D',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '8px',
+                  marginBottom: '8px',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 800, color: '#92400E' }}>
+                  <AlertTriangle size={15} />
+                  <span>Broker E&amp;O Review Flags ({selectedReq.broker_review_flags.length})</span>
+                </div>
+                <span style={{ fontSize: '11px', fontWeight: 600, color: '#B45309' }}>
+                  Internal broker checklist only — never printed on the client PDF
+                </span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {selectedReq.broker_review_flags.map((flag, idx) => {
+                  const sev = String(flag?.severity || 'info').toLowerCase();
+                  const palette =
+                    sev === 'high'
+                      ? { bg: '#FEF2F2', border: '#FCA5A5', badgeBg: '#DC2626', text: '#991B1B', label: 'HIGH' }
+                      : sev === 'warning'
+                      ? { bg: '#FFFBEB', border: '#FDE68A', badgeBg: '#D97706', text: '#92400E', label: 'WARNING' }
+                      : { bg: '#EFF6FF', border: '#BFDBFE', badgeBg: '#2563EB', text: '#1E3A8A', label: 'INFO' };
+                  return (
+                    <div
+                      key={`${flag?.code || 'flag'}_${idx}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '8px',
+                        padding: '7px 10px',
+                        borderRadius: '7px',
+                        background: palette.bg,
+                        border: `1px solid ${palette.border}`,
+                        fontSize: '12px',
+                        color: palette.text,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: '10px',
+                          fontWeight: 800,
+                          color: '#FFFFFF',
+                          background: palette.badgeBg,
+                          padding: '2px 6px',
+                          borderRadius: '4px',
+                          flexShrink: 0,
+                          marginTop: '1px',
+                        }}
+                      >
+                        {palette.label}
+                      </span>
+                      <div style={{ lineHeight: 1.4 }}>
+                        {flag?.code && (
+                          <strong style={{ marginRight: '6px', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                            [{flag.code}]
+                          </strong>
+                        )}
+                        <span>{flag?.message || String(flag)}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {editorMode === 'pdf' ? (
             <InteractivePdfFormEditor

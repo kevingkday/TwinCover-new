@@ -741,6 +741,7 @@ class SignatureRequestResponse(BaseModel):
     is_acroform: bool = True
     fields: List[SignatureFieldSchema] = []
     filled_values: Optional[Dict[str, Any]] = None
+    broker_review_flags: List[Dict[str, Any]] = []
     legal_notice_text: Optional[str] = None
     status: str
     sign_path: str
@@ -885,3 +886,4 @@ class GenerateProposalFromQuoteRequest(BaseModel):
     custom_instructions: Optional[str] = None
     title: Optional[str] = None
     review_only: bool = False
+    mode: Optional[str] = None  # "review_draft" | "bind_ready"

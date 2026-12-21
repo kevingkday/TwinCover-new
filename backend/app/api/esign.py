@@ -70,6 +70,10 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
     fields_raw = json.loads(req.fields_schema_json or "[]")
     is_acroform = any(f.get("rect") is not None for f in fields_raw)
     filled_vals = json.loads(req.filled_values_json) if req.filled_values_json else None
+    try:
+        review_flags = json.loads(req.broker_review_flags_json) if req.broker_review_flags_json else []
+    except Exception:
+        review_flags = []
 
     return {
         "id": req.id,
@@ -88,6 +92,7 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
         "is_acroform": is_acroform,
         "fields": fields_raw,
         "filled_values": filled_vals,
+        "broker_review_flags": review_flags,
         "legal_notice_text": req.legal_notice_text,
         "status": req.status,
         "sign_path": f"/sign/{req.token}",
@@ -553,11 +558,18 @@ async def generate_proposal_from_quote_artifact(
         except Exception:
             quote_text = str(art.raw_text_or_transcript)
 
-    if len(quote_text.strip()) < 100 and art.file_path and os.path.exists(art.file_path):
-        with open(art.file_path, "rb") as f:
-            quote_text = extract_text_from_pdf_bytes(f.read())
+    quote_pdf_bytes: Optional[bytes] = None
+    if art.file_path and os.path.exists(art.file_path):
+        try:
+            with open(art.file_path, "rb") as f:
+                quote_pdf_bytes = f.read()
+        except Exception as e:
+            logger.warning("Could not read quote PDF bytes from %s: %s", art.file_path, e)
 
-    if not quote_text.strip():
+    if len(quote_text.strip()) < 100 and quote_pdf_bytes:
+        quote_text = extract_text_from_pdf_bytes(quote_pdf_bytes)
+
+    if not quote_text.strip() and not quote_pdf_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Could not extract readable text from the selected quote PDF.",
@@ -572,11 +584,19 @@ async def generate_proposal_from_quote_artifact(
         brokerage_fee=payload.brokerage_fee or 0.0,
         custom_instructions=payload.custom_instructions,
         quote_filename=quote_filename,
+        quote_pdf_bytes=quote_pdf_bytes,
     )
 
     agency_name = (current_user.agency_name or "").strip()
     if not agency_name or agency_name.lower() == "twincover commercial advisors":
         agency_name = "Ocean Falls Insurance Services Limited"
+
+    raw_mode = (payload.mode or "").strip().lower()
+    if raw_mode in ("review_draft", "bind_ready"):
+        effective_mode = raw_mode
+    else:
+        effective_mode = "review_draft" if payload.review_only else "bind_ready"
+    is_review_draft = effective_mode == "review_draft"
 
     proposal_pdf_bytes = generate_proposal_pdf(
         proposal_data=proposal_data,
@@ -584,13 +604,14 @@ async def generate_proposal_from_quote_artifact(
         broker_name=current_user.full_name or "Kevin Day",
         broker_email=current_user.email or "kevin@oceanfallsinsurance.com",
         quote_filename=quote_filename,
-        review_only=bool(payload.review_only),
+        review_only=is_review_draft,
+        mode=effective_mode,
     )
 
     esign_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{sub.id}", "esign")
     os.makedirs(esign_dir, exist_ok=True)
     safe_client = re.sub(r"[^a-zA-Z0-9._-]", "_", (client_obj.name if client_obj else "Client"))[:40]
-    suffix = "_REVIEW_DRAFT" if payload.review_only else ""
+    suffix = "_REVIEW_DRAFT" if is_review_draft else ""
     out_filename = f"Proposed_Summary_of_Coverage_{safe_client}{suffix}.pdf"
     blank_path = os.path.join(esign_dir, f"proposal_{uuid.uuid4().hex[:10]}_{out_filename}")
     with open(blank_path, "wb") as f:
@@ -629,12 +650,16 @@ async def generate_proposal_from_quote_artifact(
 
     req_title = (
         (payload.title or "").strip()
-        or f"Proposed Summary of Coverage — {client_obj.name if client_obj else sub.title}"
+        or f"Proposed Summary of Coverage{' (Review Draft)' if is_review_draft else ''} — {client_obj.name if client_obj else sub.title}"
     )
     broker_note = (
-        f"Please review your Proposed Summary of Coverage prepared from {proposal_data.get('carrier_name') or 'the carrier quote'}. "
+        f"Draft for review only — prepared from {proposal_data.get('carrier_name') or 'the carrier quote'}. No signature required until coverage options are finalized."
+        if is_review_draft
+        else f"Please review your Proposed Summary of Coverage prepared from {proposal_data.get('carrier_name') or 'the carrier quote'}. "
         "To instruct us to bind coverage, please review the limits, deductibles, conditions, and subjectivities, then sign and date the Instructions to Bind on the final page."
     )
+
+    broker_review_flags = proposal_data.get("broker_review_flags") or []
 
     req = SignatureRequest(
         token=secrets.token_urlsafe(32),
@@ -649,6 +674,7 @@ async def generate_proposal_from_quote_artifact(
         blank_pdf_path=blank_path,
         blank_pdf_filename=out_filename,
         fields_schema_json=json.dumps(fields_schema),
+        broker_review_flags_json=json.dumps(broker_review_flags),
         legal_notice_text=legal_notice,
         status="draft",
         expires_at=datetime.now(timezone.utc) + timedelta(days=14),
