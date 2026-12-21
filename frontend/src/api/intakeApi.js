@@ -38,6 +38,12 @@ export const intakeApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  async fetchEmailAttachmentBlob(emailId, attachmentIndex) {
+    return apiRequest(`/intake/${emailId}/attachments/${attachmentIndex}`, {
+      responseType: 'blob',
+    });
+  },
 };
 
 export function buildGmailComposeUrl({ to = '', cc = '', subject = '', body = '' }) {

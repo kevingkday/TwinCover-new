@@ -35,6 +35,7 @@ import {
   UserPlus,
   Pencil,
   PenTool,
+  Eye,
 } from 'lucide-react';
 import { submissionsApi } from '../api/submissionsApi';
 import { intakeApi, downloadIntakeVCard } from '../api/intakeApi';
@@ -45,6 +46,7 @@ import { offlineCaptureQueue } from '../utils/offlineCaptureQueue';
 import GuidedWalkthrough from '../components/GuidedWalkthrough';
 import RenewalSignPanel from '../components/RenewalSignPanel';
 import DraftReplyModal from '../components/DraftReplyModal';
+import DocumentPreviewModal from '../components/DocumentPreviewModal';
 
 function parseServerDate(val) {
   if (!val) return null;
@@ -303,6 +305,7 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
   const [expandedVaultText, setExpandedVaultText] = useState({});
   const [expandedEmailUwUpdates, setExpandedEmailUwUpdates] = useState({});
   const [draftReplyTarget, setDraftReplyTarget] = useState(null);
+  const [previewTarget, setPreviewTarget] = useState(null);
   const [vaultFilter, setVaultFilter] = useState('all'); // 'all' | 'email' | 'pdf' | 'media'
   const [newSubFromEmailId, setNewSubFromEmailId] = useState(null);
   const [newSubFromEmailForm, setNewSubFromEmailForm] = useState({
@@ -2678,6 +2681,25 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                                       <Lock size={10} style={{ display: 'inline', marginRight: '3px' }} />
                                       Immutable
                                     </span>
+                                    {art.artifact_type !== 'email_thread' && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setPreviewTarget({
+                                            source: 'artifact',
+                                            artifactId: art.id,
+                                            filename: meta.original_filename || `artifact_${art.id}`,
+                                            contentType: meta.content_type || '',
+                                            size: meta.file_size || 0,
+                                          })
+                                        }
+                                        className="btn btn-secondary btn-sm"
+                                        style={{ padding: '4px 8px', fontSize: '11.5px', color: '#1D4ED8', borderColor: '#BFDBFE' }}
+                                        title="Preview document"
+                                      >
+                                        <Eye size={12} />
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -2738,24 +2760,39 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                                       {linkedAtts.length > 0 && (
                                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '8px' }}>
                                           {linkedAtts.map((la, idx) => (
-                                            <span
+                                            <button
                                               key={`${art.id}_att_${idx}`}
+                                              type="button"
+                                              onClick={() => {
+                                                if (la.artifact_id) {
+                                                  setPreviewTarget({
+                                                    source: 'artifact',
+                                                    artifactId: la.artifact_id,
+                                                    filename: la.filename || `attachment_${idx + 1}`,
+                                                    contentType: la.content_type || '',
+                                                    size: la.size || 0,
+                                                  });
+                                                }
+                                              }}
+                                              title="Click to preview attachment"
                                               style={{
                                                 display: 'inline-flex',
                                                 alignItems: 'center',
-                                                gap: '4px',
+                                                gap: '5px',
                                                 fontSize: '11px',
                                                 fontWeight: 600,
                                                 color: '#1D4ED8',
                                                 background: '#EFF6FF',
                                                 border: '1px solid #BFDBFE',
-                                                padding: '2px 8px',
+                                                padding: '3px 9px',
                                                 borderRadius: '999px',
+                                                cursor: la.artifact_id ? 'pointer' : 'default',
                                               }}
                                             >
                                               <Paperclip size={11} />
-                                              {la.filename}
-                                            </span>
+                                              <span>{la.filename}</span>
+                                              {la.artifact_id && <Eye size={11} />}
+                                            </button>
                                           ))}
                                         </div>
                                       )}
@@ -4031,24 +4068,42 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                         {em.attachments_meta?.length > 0 && (
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginBottom: '10px' }}>
                             {em.attachments_meta.map((att, idx) => (
-                              <span
+                              <button
                                 key={`${em.id}_att_${idx}`}
+                                type="button"
+                                onClick={() =>
+                                  setPreviewTarget({
+                                    source: att.artifact_id ? 'artifact' : 'intake_attachment',
+                                    artifactId: att.artifact_id || null,
+                                    emailId: em.id,
+                                    attachmentIndex: idx,
+                                    filename: att.filename || `attachment_${idx + 1}`,
+                                    contentType: att.content_type || '',
+                                    size: att.size || 0,
+                                  })
+                                }
+                                title="Click to preview attachment"
                                 style={{
                                   display: 'inline-flex',
                                   alignItems: 'center',
-                                  gap: '4px',
+                                  gap: '5px',
                                   fontSize: '11px',
                                   fontWeight: 600,
                                   color: '#1D4ED8',
                                   background: '#EFF6FF',
                                   border: '1px solid #BFDBFE',
-                                  padding: '2px 8px',
+                                  padding: '3px 9px',
                                   borderRadius: '999px',
+                                  cursor: 'pointer',
+                                  maxWidth: '100%',
                                 }}
                               >
-                                <Paperclip size={11} />
-                                {att.filename}
-                              </span>
+                                <Paperclip size={11} style={{ flexShrink: 0 }} />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {att.filename}
+                                </span>
+                                <Eye size={11} style={{ flexShrink: 0 }} />
+                              </button>
                             ))}
                           </div>
                         )}
@@ -4332,6 +4387,54 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
                         </div>
                       )}
 
+                      {/* Clickable Attachment Chips with Filenames & Instant Preview */}
+                      {em.attachments_meta?.length > 0 && (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '8px' }}>
+                          {em.attachments_meta.map((att, idx) => {
+                            const sizeKb = att.size ? (att.size >= 1024 * 1024 ? `${(att.size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(att.size / 1024))} KB`) : '';
+                            return (
+                              <button
+                                key={`${em.id}_auto_att_${idx}`}
+                                type="button"
+                                onClick={() =>
+                                  setPreviewTarget({
+                                    source: att.artifact_id ? 'artifact' : 'intake_attachment',
+                                    artifactId: att.artifact_id || null,
+                                    emailId: em.id,
+                                    attachmentIndex: idx,
+                                    filename: att.filename || `attachment_${idx + 1}`,
+                                    contentType: att.content_type || '',
+                                    size: att.size || 0,
+                                  })
+                                }
+                                title={`Preview ${att.filename}`}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  fontSize: '11px',
+                                  fontWeight: 600,
+                                  color: '#1D4ED8',
+                                  background: '#EFF6FF',
+                                  border: '1px solid #BFDBFE',
+                                  padding: '3px 9px',
+                                  borderRadius: '999px',
+                                  cursor: 'pointer',
+                                  maxWidth: '100%',
+                                }}
+                              >
+                                <Paperclip size={11} style={{ flexShrink: 0 }} />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '240px' }}>
+                                  {att.filename}
+                                </span>
+                                {sizeKb && <span style={{ color: '#64748B', fontWeight: 500, flexShrink: 0 }}>({sizeKb})</span>}
+                                <Eye size={11} style={{ flexShrink: 0 }} />
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
                       {/* Underwriting Info Populated from This Email */}
                       <div style={{ marginTop: '8px' }}>
                         {uwUpdates.length > 0 ? (
@@ -4495,6 +4598,13 @@ export default function ProducerCopilot({ initialClientId = null, onEditClient }
         <DraftReplyModal
           target={draftReplyTarget}
           onClose={() => setDraftReplyTarget(null)}
+        />
+      )}
+
+      {previewTarget && (
+        <DocumentPreviewModal
+          target={previewTarget}
+          onClose={() => setPreviewTarget(null)}
         />
       )}
     </div>

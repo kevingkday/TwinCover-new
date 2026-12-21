@@ -1,9 +1,12 @@
 import hmac
 import json
 import logging
+import mimetypes
+import os
 import uuid
 from typing import Any, Dict, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
@@ -322,6 +325,63 @@ def archive_inbound_email(
         "status": "archived",
         "email_id": email_row.id,
     }
+
+
+@router.get("/{email_id}/attachments/{attachment_index}")
+def stream_inbound_email_attachment(
+    email_id: int,
+    attachment_index: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Stream an attachment from an InboundEmail (either its promoted EvidenceArtifact or staged file)
+    inline so the producer can preview PDFs/images directly inside the Intake Inbox drawer.
+    """
+    email_row = (
+        db.query(InboundEmail)
+        .filter(InboundEmail.id == email_id, InboundEmail.user_id == current_user.id)
+        .first()
+    )
+    if not email_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Inbound email not found.")
+
+    att_list = json.loads(email_row.attachments_meta_json or "[]")
+    if attachment_index < 0 or attachment_index >= len(att_list):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found.")
+
+    att = att_list[attachment_index]
+    filename = att.get("filename") or f"attachment_{attachment_index}"
+    content_type = att.get("content_type") or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+
+    file_path = None
+    if att.get("artifact_id"):
+        art = (
+            db.query(EvidenceArtifact)
+            .filter(
+                EvidenceArtifact.id == att["artifact_id"],
+                EvidenceArtifact.broker_id == current_user.id,
+            )
+            .first()
+        )
+        if art and art.file_path and os.path.exists(art.file_path):
+            file_path = art.file_path
+
+    if not file_path and att.get("staged_path") and os.path.exists(att["staged_path"]):
+        file_path = att["staged_path"]
+
+    if not file_path:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Attachment file is no longer on disk.")
+
+    safe_disp = filename.replace('"', "'")
+    return FileResponse(
+        path=file_path,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_disp}"',
+            "Cache-Control": "no-store, max-age=0",
+        },
+    )
 
 
 async def _retrieve_client_rag_snippets(client_id: Optional[int], query_text: str, top_k: int = 4) -> tuple[list[str], list[str]]:

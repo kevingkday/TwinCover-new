@@ -80,6 +80,12 @@ export const submissionsApi = {
     });
   },
 
+  async fetchEvidenceArtifactBlob(artifactId) {
+    return apiRequest(`/submissions/artifacts/${artifactId}/download`, {
+      responseType: 'blob',
+    });
+  },
+
   async downloadEvidenceArtifact(artifactId, filename = 'evidence_file') {
     const blob = await apiRequest(`/submissions/artifacts/${artifactId}/download`, {
       responseType: 'blob',
