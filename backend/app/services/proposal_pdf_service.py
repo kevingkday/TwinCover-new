@@ -25,7 +25,7 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from xml.sax.saxutils import escape as xml_escape
 
 import httpx
@@ -155,11 +155,20 @@ async def extract_proposal_data_from_quote(
     custom_instructions: Optional[str] = None,
     quote_filename: Optional[str] = None,
     quote_pdf_bytes: Optional[bytes] = None,
+    progress_callback: Optional[Callable[[str, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """
     Extract, validate, and reconcile a carrier-agnostic Proposed Summary of Coverage
     from ANY carrier's commercial insurance quote PDF.
     """
+    def _emit(stage: str, pct: int, label: str) -> None:
+        if progress_callback:
+            try:
+                progress_callback(stage, pct, label)
+            except Exception:
+                pass
+
+    _emit("preprocessing", 15, "Scanning quote PDF, filtering marketing flyers & inventorying form codes...")
     use_openai = bool((settings.OPENAI_API_KEY or "").strip())
     bundle = prepare_quote_extraction_bundle(
         pdf_bytes=quote_pdf_bytes,
@@ -252,10 +261,22 @@ async def extract_proposal_data_from_quote(
     user_prompt = "\n\n".join(parts_prompt)
 
     model_used = settings.LLM_MODEL
+    page_cnt = bundle.get("page_count") or 0
+    code_cnt = len(form_codes or [])
     if use_openai:
         model_used = settings.OPENAI_PROPOSAL_MODEL or "gpt-6.3-astra"
+        _emit(
+            "extracting",
+            32,
+            f"Scanned {page_cnt} page(s) & {code_cnt} form code(s). Extracting coverage schedules with {model_used}...",
+        )
         raw_resp = await _call_openai_astra_json(system_prompt=system_prompt, user_prompt=user_prompt)
     else:
+        _emit(
+            "extracting",
+            32,
+            f"Scanned {page_cnt} page(s) & {code_cnt} form code(s). Extracting coverage schedules with local AI...",
+        )
         raw_resp = await ollama_client.generate(
             prompt=user_prompt,
             system=system_prompt,
@@ -265,6 +286,7 @@ async def extract_proposal_data_from_quote(
             num_ctx=16384,
         )
 
+    _emit("validating", 85, "Running deterministic E&O reconciliation, premium math & form-code audit...")
     data = _clean_json_response(raw_resp or "")
 
     # Normalize core structure before running the deterministic Python validation gate

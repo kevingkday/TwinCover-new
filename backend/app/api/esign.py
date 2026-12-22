@@ -7,7 +7,7 @@ import re
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import (
     APIRouter,
@@ -557,10 +557,20 @@ async def start_generate_proposal_job(
         "broker_id": broker_id,
         "submission_id": submission_id,
         "status": "running",
+        "stage": "preprocessing",
+        "progress": 8,
+        "stage_label": "Loading carrier quote PDF from Evidence Vault...",
         "request": None,
         "error": None,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+
+    def _update_progress(stage: str, pct: int, label: str) -> None:
+        job_rec = _PROPOSAL_JOBS.get(job_id)
+        if job_rec:
+            job_rec["stage"] = stage
+            job_rec["progress"] = pct
+            job_rec["stage_label"] = label
 
     async def _runner() -> None:
         bg_db = SessionLocal()
@@ -568,26 +578,38 @@ async def start_generate_proposal_job(
             bg_user = bg_db.query(User).filter(User.id == broker_id).first()
             if not bg_user:
                 raise RuntimeError("Broker account not found.")
-            result = await generate_proposal_from_quote_artifact(
+            result = await _execute_generate_proposal(
                 submission_id=submission_id,
                 payload=payload,
                 db=bg_db,
                 current_user=bg_user,
+                progress_callback=_update_progress,
             )
             _PROPOSAL_JOBS[job_id]["status"] = "completed"
+            _PROPOSAL_JOBS[job_id]["stage"] = "completed"
+            _PROPOSAL_JOBS[job_id]["progress"] = 100
+            _PROPOSAL_JOBS[job_id]["stage_label"] = "Proposed Summary of Coverage ready!"
             _PROPOSAL_JOBS[job_id]["request"] = result
         except HTTPException as he:
             _PROPOSAL_JOBS[job_id]["status"] = "failed"
+            _PROPOSAL_JOBS[job_id]["stage"] = "failed"
             _PROPOSAL_JOBS[job_id]["error"] = str(he.detail)
         except Exception as exc:
             logger.exception("Async proposal job %s failed", job_id)
             _PROPOSAL_JOBS[job_id]["status"] = "failed"
+            _PROPOSAL_JOBS[job_id]["stage"] = "failed"
             _PROPOSAL_JOBS[job_id]["error"] = str(exc) or "Proposal generation failed."
         finally:
             bg_db.close()
 
     asyncio.create_task(_runner())
-    return {"job_id": job_id, "status": "running"}
+    return {
+        "job_id": job_id,
+        "status": "running",
+        "stage": "preprocessing",
+        "progress": 8,
+        "stage_label": "Loading carrier quote PDF from Evidence Vault...",
+    }
 
 
 @router.get("/proposal-jobs/{job_id}")
@@ -602,6 +624,9 @@ def get_generate_proposal_job_status(
     return {
         "job_id": job["job_id"],
         "status": job["status"],
+        "stage": job.get("stage", "running"),
+        "progress": job.get("progress", 0),
+        "stage_label": job.get("stage_label", ""),
         "request": job["request"],
         "error": job["error"],
     }
@@ -623,6 +648,21 @@ async def generate_proposal_from_quote_artifact(
     fillable PDF directly from ANY selected carrier quote PDF in the deal's Evidence Vault, and
     open it as a signable request ready for review, PDF editing, and Client Sign Link delivery.
     """
+    return await _execute_generate_proposal(
+        submission_id=submission_id,
+        payload=payload,
+        db=db,
+        current_user=current_user,
+    )
+
+
+async def _execute_generate_proposal(
+    submission_id: int,
+    payload: GenerateProposalFromQuoteRequest,
+    db: Session,
+    current_user: User,
+    progress_callback: Optional[Callable[[str, int, str], None]] = None,
+):
     sub = (
         db.query(Submission)
         .filter(Submission.id == submission_id, Submission.broker_id == current_user.id)
@@ -689,7 +729,14 @@ async def generate_proposal_from_quote_artifact(
         custom_instructions=payload.custom_instructions,
         quote_filename=quote_filename,
         quote_pdf_bytes=quote_pdf_bytes,
+        progress_callback=progress_callback,
     )
+
+    if progress_callback:
+        try:
+            progress_callback("rendering", 93, "Rendering executive Proposed Summary of Coverage PDF...")
+        except Exception:
+            pass
 
     agency_name = (current_user.agency_name or "").strip()
     if not agency_name or agency_name.lower() == "twincover commercial advisors":

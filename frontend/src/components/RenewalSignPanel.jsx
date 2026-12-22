@@ -106,6 +106,11 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
   const [proposalReviewOnly, setProposalReviewOnly] = useState(true);
   const [generatingProposal, setGeneratingProposal] = useState(false);
   const [proposalElapsedSec, setProposalElapsedSec] = useState(0);
+  const [proposalProgress, setProposalProgress] = useState({
+    stage: 'preprocessing',
+    progress: 0,
+    stageLabel: '',
+  });
 
   useEffect(() => {
     if (pdfVaultArtifacts.length === 0) {
@@ -130,8 +135,16 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     }
     setGeneratingProposal(true);
     setProposalElapsedSec(0);
+    setProposalProgress({
+      stage: 'preprocessing',
+      progress: 8,
+      stageLabel: 'Loading carrier quote PDF from Evidence Vault...',
+    });
     setError(null);
     setSuccessMsg(null);
+    const tickTimer = setInterval(() => {
+      setProposalElapsedSec((s) => s + 1);
+    }, 1000);
     try {
       const feeNum = parseFloat(String(proposalBrokerageFee || '0').replace(/[^0-9.]/g, '')) || 0;
       const created = await esignApi.generateProposalFromQuote(
@@ -143,7 +156,19 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
           review_only: proposalReviewOnly,
           mode: proposalReviewOnly ? 'review_draft' : 'bind_ready',
         },
-        { onProgress: (sec) => setProposalElapsedSec(sec) }
+        {
+          onProgress: (info) => {
+            if (typeof info === 'number') {
+              setProposalElapsedSec(info);
+            } else if (info && typeof info === 'object') {
+              setProposalProgress({
+                stage: info.stage || 'extracting',
+                progress: info.progress ?? 35,
+                stageLabel: info.stageLabel || 'Analyzing carrier quote...',
+              });
+            }
+          },
+        }
       );
       await loadTemplatesAndRequests();
       syncSelectedRequest(created);
@@ -157,6 +182,7 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     } catch (err) {
       setError(err.message || 'Failed to generate Proposed Summary of Coverage.');
     } finally {
+      clearInterval(tickTimer);
       setGeneratingProposal(false);
     }
   };
@@ -761,6 +787,79 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
               </span>
             </label>
           )}
+
+          {generatingProposal && (() => {
+            const stages = [
+              { id: 'preprocessing', label: '1. Scan PDF & Form Codes' },
+              { id: 'extracting', label: '2. AI Schedule Extraction' },
+              { id: 'validating', label: '3. E&O Reconciliation' },
+              { id: 'rendering', label: '4. Build Executive PDF' },
+            ];
+            const stageIdx = Math.max(0, stages.findIndex((s) => s.id === proposalProgress.stage));
+            // Smoothly creep bar during long AI reasoning (between 32% and 82%) so user sees continuous motion
+            const smoothPct =
+              proposalProgress.stage === 'extracting'
+                ? Math.min(82, Math.max(proposalProgress.progress || 32, 32 + Math.round(proposalElapsedSec * 0.65)))
+                : Math.min(100, Math.max(8, proposalProgress.progress || 10));
+            const mins = Math.floor(proposalElapsedSec / 60);
+            const secs = String(proposalElapsedSec % 60).padStart(2, '0');
+            return (
+              <div
+                style={{
+                  marginTop: '6px',
+                  padding: '12px 14px',
+                  borderRadius: '10px',
+                  background: '#FFFFFF',
+                  border: '1px solid #93C5FD',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                  <div style={{ fontSize: '12px', fontWeight: 700, color: '#1E3A8A' }}>
+                    {proposalProgress.stageLabel || 'Analyzing carrier quote & building Proposed Summary of Coverage...'}
+                  </div>
+                  <div style={{ fontSize: '11.5px', fontWeight: 700, color: '#2563EB', fontFamily: 'var(--font-mono)' }}>
+                    {smoothPct}% · {mins}:{secs}
+                  </div>
+                </div>
+                <div style={{ width: '100%', height: '8px', borderRadius: '999px', background: '#DBEAFE', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      width: `${smoothPct}%`,
+                      height: '100%',
+                      borderRadius: '999px',
+                      background: 'linear-gradient(90deg, #2563EB, #3B82F6)',
+                      transition: 'width 0.6s ease',
+                    }}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {stages.map((st, idx) => {
+                    const isDone = idx < stageIdx || proposalProgress.stage === 'completed';
+                    const isActive = idx === stageIdx && proposalProgress.stage !== 'completed';
+                    return (
+                      <span
+                        key={st.id}
+                        style={{
+                          fontSize: '11px',
+                          fontWeight: isActive || isDone ? 700 : 500,
+                          padding: '3px 8px',
+                          borderRadius: '999px',
+                          background: isDone ? '#DCFCE7' : isActive ? '#EFF6FF' : '#F1F5F9',
+                          color: isDone ? '#166534' : isActive ? '#1D4ED8' : '#64748B',
+                          border: `1px solid ${isDone ? '#86EFAC' : isActive ? '#93C5FD' : '#E2E8F0'}`,
+                        }}
+                      >
+                        {isDone ? '✓ ' : isActive ? '● ' : ''}{st.label}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
         </form>
       </div>
 

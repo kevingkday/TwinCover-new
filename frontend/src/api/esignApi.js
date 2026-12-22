@@ -91,11 +91,27 @@ export const esignApi = {
 
     const startedAt = Date.now();
     const maxWaitMs = 5 * 60 * 1000; // 5 minutes ceiling
+    if (onProgress) {
+      onProgress({
+        elapsedSec: 0,
+        stage: job.stage || 'preprocessing',
+        progress: job.progress || 8,
+        stageLabel: job.stage_label || 'Loading carrier quote PDF from Evidence Vault...',
+      });
+    }
+
     while (Date.now() - startedAt < maxWaitMs) {
-      await new Promise((r) => setTimeout(r, 2500));
+      await new Promise((r) => setTimeout(r, 2000));
       const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
-      if (onProgress) onProgress(elapsedSec);
       const statusRes = await apiRequest(`/esign/proposal-jobs/${encodeURIComponent(job.job_id)}`);
+      if (onProgress) {
+        onProgress({
+          elapsedSec,
+          stage: statusRes.stage || 'extracting',
+          progress: statusRes.progress ?? 35,
+          stageLabel: statusRes.stage_label || 'Analyzing carrier quote...',
+        });
+      }
       if (statusRes.status === 'completed' && statusRes.request) {
         return statusRes.request;
       }
