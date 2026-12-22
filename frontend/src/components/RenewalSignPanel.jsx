@@ -188,6 +188,7 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
   };
 
   const [showAdvisoryFlags, setShowAdvisoryFlags] = useState(false);
+  const [showAuditDetails, setShowAuditDetails] = useState(false);
   const [regeneratingPdf, setRegeneratingPdf] = useState(false);
   const [pdfVersion, setPdfVersion] = useState(0);
   const [proposalMetaEdit, setProposalMetaEdit] = useState({
@@ -246,6 +247,7 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
       broker_note: req?.broker_note || '',
     });
     setShowAdvisoryFlags(false);
+    setShowAuditDetails(false);
     if (req?.proposal_metadata) {
       setProposalMetaEdit({
         named_insured: req.proposal_metadata.named_insured || '',
@@ -837,16 +839,22 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
 
           {generatingProposal && (() => {
             const stages = [
-              { id: 'preprocessing', label: '1. Scan PDF & Form Codes' },
-              { id: 'extracting', label: '2. AI Schedule Extraction' },
-              { id: 'validating', label: '3. E&O Reconciliation' },
-              { id: 'rendering', label: '4. Build Executive PDF' },
+              { id: 'preprocessing', label: '1. Scan Cover Note' },
+              { id: 'extracting', label: '2. AI Extraction' },
+              { id: 'validating', label: '3. E&O Validation' },
+              { id: 'rendering', label: '4. Render PDF' },
+              { id: 'auditing', label: '5. Auditing PDF vs. Cover Note' },
             ];
+            if (proposalProgress.stage === 'repairing') {
+              stages.push({ id: 'repairing', label: '6. Auto-Repairing Flagged Items' });
+            }
             const stageIdx = Math.max(0, stages.findIndex((s) => s.id === proposalProgress.stage));
-            // Smoothly creep bar during long AI reasoning (between 32% and 82%) so user sees continuous motion
+            // Smoothly creep bar during long AI reasoning so user sees continuous motion
             const smoothPct =
               proposalProgress.stage === 'extracting'
-                ? Math.min(82, Math.max(proposalProgress.progress || 32, 32 + Math.round(proposalElapsedSec * 0.65)))
+                ? Math.min(68, Math.max(proposalProgress.progress || 32, 32 + Math.round(proposalElapsedSec * 0.5)))
+                : proposalProgress.stage === 'auditing'
+                ? Math.min(92, Math.max(proposalProgress.progress || 82, 82 + Math.round(Math.max(0, proposalElapsedSec - 30) * 0.25)))
                 : Math.min(100, Math.max(8, proposalProgress.progress || 10));
             const mins = Math.floor(proposalElapsedSec / 60);
             const secs = String(proposalElapsedSec % 60).padStart(2, '0');
@@ -1087,6 +1095,145 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
               </button>
             </div>
           </div>
+
+          {/* Independent Agent 2 Side-by-Side E&O Audit Badge (Broker-Only) */}
+          {selectedReq.proposal_audit && (() => {
+            const audit = selectedReq.proposal_audit;
+            const auditStatus = String(audit.audit_status || 'verified_clean').toLowerCase();
+            const autoFixed = Array.isArray(audit.auto_fixed_issues) ? audit.auto_fixed_issues : [];
+            const remaining = Array.isArray(audit.remaining_issues) ? audit.remaining_issues : [];
+            const isClean = auditStatus === 'verified_clean' && remaining.length === 0;
+            const isAutoFixed = auditStatus === 'auto_fixed' && remaining.length === 0;
+            const isError = auditStatus === 'error';
+
+            const theme = isClean
+              ? {
+                  bg: '#F0FDF4',
+                  border: '#86EFAC',
+                  badgeBg: '#16A34A',
+                  text: '#166534',
+                  title: 'E&O Audited — Verified Clean',
+                }
+              : isAutoFixed
+              ? {
+                  bg: '#EFF6FF',
+                  border: '#93C5FD',
+                  badgeBg: '#0284C7',
+                  text: '#0C4A6E',
+                  title: `E&O Audited — Auto-Fixed ${autoFixed.length} Issue${autoFixed.length === 1 ? '' : 's'}`,
+                }
+              : isError
+              ? {
+                  bg: '#FFFBEB',
+                  border: '#FCD34D',
+                  badgeBg: '#D97706',
+                  text: '#92400E',
+                  title: 'E&O Audit — AI Check Unavailable (Review Manually)',
+                }
+              : {
+                  bg: '#FEF2F2',
+                  border: '#FCA5A5',
+                  badgeBg: '#DC2626',
+                  text: '#991B1B',
+                  title: `E&O Audit — ${remaining.length} Unresolved Item${remaining.length === 1 ? '' : 's'} Need Review`,
+                };
+
+            return (
+              <div
+                style={{
+                  marginBottom: '12px',
+                  padding: '10px 14px',
+                  borderRadius: '10px',
+                  background: theme.bg,
+                  border: `1px solid ${theme.border}`,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        fontSize: '11.5px',
+                        fontWeight: 800,
+                        color: '#FFFFFF',
+                        background: theme.badgeBg,
+                        padding: '3px 9px',
+                        borderRadius: '999px',
+                      }}
+                    >
+                      {isClean || isAutoFixed ? <CheckCircle2 size={12} /> : <AlertTriangle size={12} />}
+                      <span>{theme.title}</span>
+                    </span>
+                    {audit.summary && (
+                      <span style={{ fontSize: '12px', color: theme.text, fontWeight: 600 }}>
+                        {audit.summary}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    {audit.page_count > 0 && (
+                      <span style={{ fontSize: '11px', color: '#64748B', fontWeight: 600 }}>
+                        {audit.page_count} page{audit.page_count === 1 ? '' : 's'} · {audit.engine || 'Agent 2'}
+                      </span>
+                    )}
+                    {autoFixed.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAuditDetails((p) => !p)}
+                        className="btn btn-secondary btn-sm"
+                        style={{ fontSize: '11px', padding: '3px 9px' }}
+                      >
+                        {showAuditDetails ? 'Hide Auto-Fix Log' : `Show ${autoFixed.length} Auto-Fixed`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Auto-fixed details (collapsible) */}
+                {showAuditDetails && autoFixed.length > 0 && (
+                  <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: `1px dashed ${theme.border}`, display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                    {autoFixed.map((iss, idx) => (
+                      <div key={`fix_${iss.code}_${idx}`} style={{ fontSize: '11.5px', color: '#0C4A6E', lineHeight: 1.4 }}>
+                        <strong>✓ [{iss.code}] {iss.field_or_section}:</strong> {iss.patch_instruction || iss.expected_from_cover_note}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Unresolved remaining issues (expanded automatically so broker sees them immediately) */}
+                {remaining.length > 0 && (
+                  <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: `1px dashed ${theme.border}`, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {remaining.map((iss, idx) => (
+                      <div
+                        key={`rem_${iss.code}_${idx}`}
+                        style={{
+                          padding: '6px 10px',
+                          borderRadius: '7px',
+                          background: '#FFFFFF',
+                          border: '1px solid #FCA5A5',
+                          fontSize: '12px',
+                          color: '#991B1B',
+                          lineHeight: 1.4,
+                        }}
+                      >
+                        <div>
+                          <strong>[{iss.code}] {iss.field_or_section}</strong>
+                        </div>
+                        {iss.expected_from_cover_note && (
+                          <div><strong>Cover Note:</strong> {iss.expected_from_cover_note}</div>
+                        )}
+                        {iss.found_in_pdf && (
+                          <div><strong>Found in PDF:</strong> {iss.found_in_pdf}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Quick Editable Proposal Metadata Bar (Instant PDF Regenerate — No LLM Re-Run) */}
           {selectedReq.proposal_metadata && (

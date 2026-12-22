@@ -743,6 +743,7 @@ class SignatureRequestResponse(BaseModel):
     filled_values: Optional[Dict[str, Any]] = None
     broker_review_flags: List[Dict[str, Any]] = []
     proposal_metadata: Optional[Dict[str, Any]] = None
+    proposal_audit: Optional[Dict[str, Any]] = None
     legal_notice_text: Optional[str] = None
     status: str
     sign_path: str

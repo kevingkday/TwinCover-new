@@ -368,11 +368,14 @@ async def extract_proposal_data_from_quote(
     }
 
     # Run mandatory deterministic Python validation & reconciliation gate
-    return validate_and_reconcile_proposal(
+    validated = validate_and_reconcile_proposal(
         proposal_data=normalized,
         declarations_form_codes=form_codes,
         quote_filename=quote_filename,
     )
+    validated["_cover_note_text"] = declarations_text
+    validated["_declarations_form_codes"] = form_codes
+    return validated
 
 
 def generate_proposal_pdf(
@@ -1037,3 +1040,259 @@ def generate_proposal_pdf(
 
     c.save()
     return buf.getvalue()
+
+
+async def repair_proposal_data_from_audit(
+    cover_note_text: str,
+    current_proposal_data: Dict[str, Any],
+    critical_issues: List[Dict[str, Any]],
+    declarations_form_codes: Optional[List[Dict[str, Any]]] = None,
+    brokerage_fee: float = 0.0,
+    quote_filename: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Single-pass targeted patch call to Agent 1 using Agent 2's exact `critical_issues`
+    and `patch_instructions`. Preserves all already-accurate sections while fixing ONLY
+    the flagged E&O defects, then re-runs the deterministic validation gate.
+    """
+    clean_current = {
+        k: v for k, v in (current_proposal_data or {}).items()
+        if not k.startswith("_")
+    }
+    system_prompt = (
+        "You are a senior Canadian commercial insurance broker applying a surgical E&O patch "
+        "to a Proposed Summary of Coverage JSON.\n"
+        "An independent E&O auditor compared your previous rendered PDF against the carrier's "
+        "original Cover Note and flagged specific critical/major defects below.\n"
+        "RULES:\n"
+        "1. Fix EVERY flagged defect in `CRITICAL_ISSUES_TO_FIX` strictly using the exact facts "
+        "in the original Cover Note.\n"
+        "2. Preserve all already-accurate sections, rows, limits, deductibles, premiums, and bullets.\n"
+        "3. Keep `carrier_name` concise (<= 60 chars), keep Cover Note fidelity only (no 40-row "
+        "wording-appendix expansion), keep zero broker commission leakage, and zero AI meta-commentary.\n"
+        "4. Return ONLY the complete, corrected JSON object matching the exact same schema."
+    )
+    user_prompt = (
+        f"=== CRITICAL_ISSUES_TO_FIX ===\n{json.dumps(critical_issues, ensure_ascii=False, indent=2)}\n\n"
+        f"=== CURRENT_PROPOSAL_JSON ===\n{json.dumps(clean_current, ensure_ascii=False)[:24000]}\n\n"
+        f"=== ORIGINAL_COVER_NOTE_TEXT ===\n{(cover_note_text or '')[:35000]}\n\n"
+        "Return the complete, patched JSON object now:"
+    )
+
+    use_openai = bool((settings.OPENAI_API_KEY or "").strip())
+    if use_openai:
+        raw_resp = await _call_openai_astra_json(system_prompt=system_prompt, user_prompt=user_prompt)
+    else:
+        raw_resp = await ollama_client.generate(
+            prompt=user_prompt,
+            system=system_prompt,
+            json_format=True,
+            temperature=0.05,
+            timeout=120.0,
+            num_ctx=16384,
+        )
+
+    patched = _clean_json_response(raw_resp or "")
+    if not patched or not patched.get("coverage_sections"):
+        # Safety net: never wipe out a valid proposal if patch output is malformed
+        logger.warning("Targeted repair returned empty/invalid JSON; keeping prior validated proposal.")
+        return current_proposal_data
+
+    # Preserve brokerage fee and model metadata
+    pay = dict(patched.get("payment_summary") or {})
+    broker_fee_num = max(0.0, float(brokerage_fee or 0.0))
+    if broker_fee_num > 0 and not pay.get("brokerage_fee"):
+        pay["brokerage_fee"] = fmt_currency(broker_fee_num)
+    patched["payment_summary"] = pay
+    patched["model_used"] = current_proposal_data.get("model_used") or settings.OPENAI_PROPOSAL_MODEL
+
+    return validate_and_reconcile_proposal(
+        proposal_data=patched,
+        declarations_form_codes=declarations_form_codes,
+        quote_filename=quote_filename,
+    )
+
+
+async def build_audited_proposal_package(
+    quote_text: str = "",
+    client_name: Optional[str] = None,
+    client_address: Optional[str] = None,
+    brokerage_fee: float = 0.0,
+    custom_instructions: Optional[str] = None,
+    quote_filename: Optional[str] = None,
+    quote_pdf_bytes: Optional[bytes] = None,
+    agency_name: str = "Ocean Falls Insurance Services Limited",
+    broker_name: str = "Kevin Day",
+    broker_email: str = "kevin@oceanfallsinsurance.com",
+    mode: str = "review_draft",
+    progress_callback: Optional[Callable[[str, int, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Full Maker-Checker proposal pipeline:
+      1. Cover-Note-only slicing & Agent 1 extraction + deterministic validation.
+      2. Initial ReportLab PDF rendering.
+      3. Agent 2 independent side-by-side E&O audit (Cover Note vs. rendered PDF).
+      4. Single-pass targeted auto-repair loop (strictly capped at `PROPOSAL_AUDIT_MAX_REPAIR_PASSES`),
+         re-validation, PDF re-render, and post-repair verification audit.
+    Never blocks delivery on Agent 2 API timeout/refusal.
+    """
+    from app.services.proposal_audit_service import audit_rendered_proposal_with_astra
+
+    def _emit(stage: str, pct: int, label: str) -> None:
+        if progress_callback:
+            try:
+                progress_callback(stage, pct, label)
+            except Exception:
+                pass
+
+    effective_mode = (mode or "review_draft").strip().lower()
+    if effective_mode not in ("review_draft", "bind_ready"):
+        effective_mode = "review_draft"
+    is_review_draft = effective_mode == "review_draft"
+
+    # Stages 1-3: Preprocess -> Extract (Agent 1) -> Deterministic Validate
+    proposal_data = await extract_proposal_data_from_quote(
+        quote_text=quote_text,
+        client_name=client_name,
+        client_address=client_address,
+        brokerage_fee=brokerage_fee,
+        custom_instructions=custom_instructions,
+        quote_filename=quote_filename,
+        quote_pdf_bytes=quote_pdf_bytes,
+        progress_callback=progress_callback,
+    )
+    cover_note_text = str(proposal_data.pop("_cover_note_text", "") or quote_text or "")
+    form_codes = proposal_data.pop("_declarations_form_codes", None)
+
+    # Stage 4: Render initial PDF
+    _emit("rendering", 72, "Rendering executive Proposed Summary of Coverage PDF...")
+    pdf_bytes = generate_proposal_pdf(
+        proposal_data=proposal_data,
+        agency_name=agency_name,
+        broker_name=broker_name,
+        broker_email=broker_email,
+        quote_filename=quote_filename,
+        review_only=is_review_draft,
+        mode=effective_mode,
+    )
+
+    # Stage 5: Independent Agent 2 Side-by-Side E&O Audit
+    max_repairs = max(0, int(getattr(settings, "PROPOSAL_AUDIT_MAX_REPAIR_PASSES", 1)))
+    audit_enabled = bool(getattr(settings, "PROPOSAL_AUDIT_ENABLED", True))
+
+    _emit("auditing", 82, "Auditing rendered PDF side-by-side against original Cover Note (Agent 2)...")
+    initial_audit = await audit_rendered_proposal_with_astra(
+        cover_note_text=cover_note_text,
+        rendered_pdf_bytes=pdf_bytes,
+        proposal_data=proposal_data,
+        mode=effective_mode,
+        quote_filename=quote_filename,
+        use_llm=audit_enabled,
+    )
+
+    repair_passes_run = 0
+    auto_fixed_issues: List[Dict[str, Any]] = []
+    final_audit = dict(initial_audit)
+
+    # Stage 6: Single-Pass Auto-Repair Loop (runs ONLY if audit failed and not an API error)
+    if (
+        not initial_audit.get("passed", True)
+        and initial_audit.get("audit_status") != "error"
+        and initial_audit.get("critical_issues")
+        and max_repairs > 0
+    ):
+        while repair_passes_run < max_repairs:
+            repair_passes_run += 1
+            issues_to_fix = list(final_audit.get("critical_issues") or [])
+            if not issues_to_fix:
+                break
+
+            _emit(
+                "repairing",
+                90,
+                f"Auto-repairing {len(issues_to_fix)} E&O item(s) flagged by auditor (pass {repair_passes_run}/{max_repairs})...",
+            )
+            try:
+                proposal_data = await repair_proposal_data_from_audit(
+                    cover_note_text=cover_note_text,
+                    current_proposal_data=proposal_data,
+                    critical_issues=issues_to_fix,
+                    declarations_form_codes=form_codes,
+                    brokerage_fee=brokerage_fee,
+                    quote_filename=quote_filename,
+                )
+                pdf_bytes = generate_proposal_pdf(
+                    proposal_data=proposal_data,
+                    agency_name=agency_name,
+                    broker_name=broker_name,
+                    broker_email=broker_email,
+                    quote_filename=quote_filename,
+                    review_only=is_review_draft,
+                    mode=effective_mode,
+                )
+            except Exception as repair_exc:
+                logger.warning("Proposal auto-repair pass %d failed gracefully: %s", repair_passes_run, repair_exc)
+                break
+
+            _emit("auditing", 95, "Verifying repaired PDF against Cover Note...")
+            post_audit = await audit_rendered_proposal_with_astra(
+                cover_note_text=cover_note_text,
+                rendered_pdf_bytes=pdf_bytes,
+                proposal_data=proposal_data,
+                mode=effective_mode,
+                quote_filename=quote_filename,
+                use_llm=audit_enabled,
+            )
+
+            remaining_codes = {str(i.get("code") or "") for i in (post_audit.get("critical_issues") or [])}
+            for prev_iss in issues_to_fix:
+                if str(prev_iss.get("code") or "") not in remaining_codes:
+                    auto_fixed_issues.append(prev_iss)
+
+            final_audit = dict(post_audit)
+            if final_audit.get("passed") or final_audit.get("audit_status") == "error":
+                break
+
+    # Finalize structured audit record for broker UI & DB persistence
+    remaining_issues = list(final_audit.get("critical_issues") or [])
+    raw_status = final_audit.get("audit_status") or "completed"
+    if raw_status == "error":
+        resolved_status = "error"
+        # Surface non-blocking broker warning flag when Agent 2 errored/refused
+        flags = list(proposal_data.get("broker_review_flags") or [])
+        if not any(f.get("code") == "AUDIT_AGENT_UNAVAILABLE" for f in flags):
+            flags.append({
+                "severity": "warning",
+                "code": "AUDIT_AGENT_UNAVAILABLE",
+                "message": final_audit.get("summary") or "AI side-by-side audit was unavailable; review PDF manually before sending.",
+            })
+        proposal_data["broker_review_flags"] = flags
+    elif raw_status == "deterministic_only":
+        resolved_status = "verified_clean" if not remaining_issues else "needs_review"
+    elif not remaining_issues and auto_fixed_issues:
+        resolved_status = "auto_fixed"
+    elif not remaining_issues:
+        resolved_status = "verified_clean"
+    else:
+        resolved_status = "needs_review"
+
+    proposal_audit = {
+        "audit_status": resolved_status,
+        "engine": final_audit.get("model_used") or "deterministic",
+        "page_count": final_audit.get("page_count") or 0,
+        "passed": len(remaining_issues) == 0 and resolved_status != "error",
+        "repair_passes_run": repair_passes_run,
+        "checklist": final_audit.get("checklist") or {},
+        "auto_fixed_issues": auto_fixed_issues,
+        "remaining_issues": remaining_issues,
+        "advisory_notes": (final_audit.get("advisory_notes") or [])[:5],
+        "summary": final_audit.get("summary") or "",
+        "error": final_audit.get("error"),
+    }
+
+    return {
+        "proposal_data": proposal_data,
+        "pdf_bytes": pdf_bytes,
+        "proposal_audit": proposal_audit,
+        "cover_note_text": cover_note_text,
+    }

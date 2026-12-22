@@ -49,6 +49,7 @@ from app.services.job_queue import job_queue
 from app.services.notification_service import notification_service
 from app.services.pdf_esign_service import pdf_esign_service
 from app.services.proposal_pdf_service import (
+    build_audited_proposal_package,
     extract_proposal_data_from_quote,
     extract_text_from_pdf_bytes,
     generate_proposal_pdf,
@@ -94,6 +95,13 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
         except Exception:
             proposal_metadata = None
 
+    proposal_audit = None
+    if getattr(req, "proposal_audit_json", None):
+        try:
+            proposal_audit = json.loads(req.proposal_audit_json)
+        except Exception:
+            proposal_audit = None
+
     return {
         "id": req.id,
         "token": req.token,
@@ -113,6 +121,7 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
         "filled_values": filled_vals,
         "broker_review_flags": review_flags,
         "proposal_metadata": proposal_metadata,
+        "proposal_audit": proposal_audit,
         "legal_notice_text": req.legal_notice_text,
         "status": req.status,
         "sign_path": f"/sign/{req.token}",
@@ -740,23 +749,6 @@ async def _execute_generate_proposal(
 
     client_obj = db.query(Client).filter(Client.id == sub.client_id).first()
 
-    proposal_data = await extract_proposal_data_from_quote(
-        quote_text=quote_text,
-        client_name=client_obj.name if client_obj else None,
-        client_address=getattr(client_obj, "address", None) if client_obj else None,
-        brokerage_fee=payload.brokerage_fee or 0.0,
-        custom_instructions=payload.custom_instructions,
-        quote_filename=quote_filename,
-        quote_pdf_bytes=quote_pdf_bytes,
-        progress_callback=progress_callback,
-    )
-
-    if progress_callback:
-        try:
-            progress_callback("rendering", 93, "Rendering executive Proposed Summary of Coverage PDF...")
-        except Exception:
-            pass
-
     agency_name = (current_user.agency_name or "").strip()
     if not agency_name or agency_name.lower() == "twincover commercial advisors":
         agency_name = "Ocean Falls Insurance Services Limited"
@@ -768,15 +760,24 @@ async def _execute_generate_proposal(
         effective_mode = "review_draft" if payload.review_only else "bind_ready"
     is_review_draft = effective_mode == "review_draft"
 
-    proposal_pdf_bytes = generate_proposal_pdf(
-        proposal_data=proposal_data,
+    audited_pkg = await build_audited_proposal_package(
+        quote_text=quote_text,
+        client_name=client_obj.name if client_obj else None,
+        client_address=getattr(client_obj, "address", None) if client_obj else None,
+        brokerage_fee=payload.brokerage_fee or 0.0,
+        custom_instructions=payload.custom_instructions,
+        quote_filename=quote_filename,
+        quote_pdf_bytes=quote_pdf_bytes,
         agency_name=agency_name,
         broker_name=current_user.full_name or "Kevin Day",
         broker_email=current_user.email or "kevin@oceanfallsinsurance.com",
-        quote_filename=quote_filename,
-        review_only=is_review_draft,
         mode=effective_mode,
+        progress_callback=progress_callback,
     )
+    proposal_data = audited_pkg["proposal_data"]
+    proposal_pdf_bytes = audited_pkg["pdf_bytes"]
+    proposal_audit = audited_pkg["proposal_audit"]
+    cover_note_text_saved = audited_pkg.get("cover_note_text") or ""
 
     esign_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{sub.id}", "esign")
     os.makedirs(esign_dir, exist_ok=True)
@@ -833,6 +834,7 @@ async def _execute_generate_proposal(
     persisted_proposal = dict(proposal_data)
     persisted_proposal["_mode"] = effective_mode
     persisted_proposal["_quote_filename"] = quote_filename
+    persisted_proposal["_cover_note_text"] = cover_note_text_saved[:35000]
 
     req = SignatureRequest(
         token=secrets.token_urlsafe(32),
@@ -849,6 +851,7 @@ async def _execute_generate_proposal(
         fields_schema_json=json.dumps(fields_schema),
         broker_review_flags_json=json.dumps(broker_review_flags),
         proposal_data_json=json.dumps(persisted_proposal),
+        proposal_audit_json=json.dumps(proposal_audit),
         legal_notice_text=legal_notice,
         status="draft",
         expires_at=datetime.now(timezone.utc) + timedelta(days=14),
@@ -957,12 +960,51 @@ def regenerate_proposal_pdf_without_llm(
     persisted = dict(validated)
     persisted["_mode"] = effective_mode
     persisted["_quote_filename"] = quote_filename
+    cover_note_saved = pdata.get("_cover_note_text") or ""
+    persisted["_cover_note_text"] = cover_note_saved
+
+    # Re-run fast deterministic PDF audit (<50ms, no LLM call) so audit badge stays accurate
+    from app.services.proposal_audit_service import inspect_rendered_proposal_pdf
+    det_check = inspect_rendered_proposal_pdf(
+        rendered_pdf_bytes=proposal_pdf_bytes,
+        cover_note_text=cover_note_saved,
+        proposal_data=validated,
+        mode=effective_mode,
+    )
+    prev_audit = {}
+    if getattr(req, "proposal_audit_json", None):
+        try:
+            prev_audit = json.loads(req.proposal_audit_json) or {}
+        except Exception:
+            prev_audit = {}
+    det_issues = det_check["deterministic_issues"]
+    updated_audit = {
+        "audit_status": "verified_clean" if not det_issues else "needs_review",
+        "engine": prev_audit.get("engine") or "deterministic",
+        "page_count": det_check["page_count"],
+        "passed": len(det_issues) == 0,
+        "repair_passes_run": prev_audit.get("repair_passes_run", 0),
+        "checklist": {
+            **(prev_audit.get("checklist") or {}),
+            "header_term_and_cleanliness": det_check["header_clean"],
+        },
+        "auto_fixed_issues": prev_audit.get("auto_fixed_issues") or [],
+        "remaining_issues": det_issues,
+        "advisory_notes": prev_audit.get("advisory_notes") or [],
+        "summary": (
+            f"Re-verified deterministically after broker header edit ({det_check['page_count']} page(s))."
+            if not det_issues
+            else f"Deterministic PDF check found {len(det_issues)} item(s) after header edit."
+        ),
+        "error": None,
+    }
 
     req.blank_pdf_path = new_path
     req.blank_pdf_filename = out_filename
     req.fields_schema_json = json.dumps(fields_schema)
     req.broker_review_flags_json = json.dumps(validated.get("broker_review_flags") or [])
     req.proposal_data_json = json.dumps(persisted)
+    req.proposal_audit_json = json.dumps(updated_audit)
     req.legal_notice_text = legal_notice
     req.title = f"Proposed Summary of Coverage{' (Review Draft)' if is_review_draft else ''} — {validated.get('named_insured') or 'Client'}"[:250]
     db.commit()

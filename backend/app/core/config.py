@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     OPENAI_PROPOSAL_MODEL: str = "gpt-6.3-astra"
     OPENAI_REASONING_EFFORT: str = "high"
 
+    # Independent "Agent 2" Side-by-Side E&O Proposal Auditor & Single-Pass Auto-Repair
+    PROPOSAL_AUDIT_ENABLED: bool = True
+    OPENAI_AUDIT_MODEL: str = ""  # Defaults to OPENAI_PROPOSAL_MODEL when blank
+    OPENAI_AUDIT_REASONING_EFFORT: str = "medium"
+    PROPOSAL_AUDIT_MAX_REPAIR_PASSES: int = 1
+
     # Local Audio Transcription (faster-whisper)
     WHISPER_MODEL: str = "large-v3-turbo"
     WHISPER_DEVICE: str = "auto"

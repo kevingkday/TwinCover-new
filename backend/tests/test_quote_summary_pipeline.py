@@ -520,3 +520,394 @@ def test_pdf_layout_text_integrity_review_draft_and_bind_ready():
     widget_names = [w.field_name for p in bind_doc for w in (p.widgets() or [])]
     assert "Signature_of_Applicant" in widget_names
     assert "Printed_Name" in widget_names
+
+
+# ==============================================================================
+# Task 5: Independent "Agent 2" Side-by-Side E&O Auditor & Single-Pass Auto-Repair
+# ==============================================================================
+
+
+def test_agent2_clean_pass_triggers_zero_repairs(monkeypatch):
+    """Task 5.1: Clean Cover Note + clean rendered PDF -> Agent 2 passes -> 0 repair passes."""
+    import asyncio
+    from app.core.config import settings
+    from app.services import proposal_audit_service, proposal_pdf_service
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-mock")
+    monkeypatch.setattr(settings, "PROPOSAL_AUDIT_ENABLED", True)
+    monkeypatch.setattr(settings, "PROPOSAL_AUDIT_MAX_REPAIR_PASSES", 1)
+
+    clean_agent1_json = json.dumps({
+        "named_insured": "Northstar Commercial Clinics Ltd.",
+        "mailing_address": "1110 - 6388 No. 3 Road, Richmond, BC V6Y 2B3",
+        "occupancy": "Medical Spa",
+        "carrier_name": "Summit Commercial MGA",
+        "quote_or_policy_ref": "Q-884120",
+        "quotation_date": "Dec 18, 2026",
+        "policy_term_start": "Jan 11, 2027",
+        "policy_term_end": "Jan 11, 2028",
+        "coverage_sections": [
+            {
+                "section_title": "SECTION 1 - PROPERTY COVERAGES",
+                "items": [
+                    {"coverage": "Contents of Every Description", "limit": "$771,750", "deductible": "$2,500", "premium": "$3,466"},
+                ],
+            }
+        ],
+        "payment_summary": {"policy_premium": "$3,466", "underwriter_fee": "$250"},
+        "conditions": ["90% co-insurance applies."],
+        "notable_exclusions": ["Cyber exclusion applies."],
+        "subjectivities": ["Written confirmation to bind."],
+        "recommended_coverages": ["Standalone Cyber Liability."],
+        "broker_review_flags": [],
+    })
+
+    agent1_calls = []
+    agent2_calls = []
+
+    async def _fake_agent1(system_prompt: str, user_prompt: str):
+        agent1_calls.append(user_prompt)
+        return clean_agent1_json
+
+    async def _fake_agent2(system_prompt: str, user_prompt: str):
+        agent2_calls.append(user_prompt)
+        return {
+            "_model": "gpt-6.3-astra",
+            "passed": True,
+            "checklist": {
+                "math_and_fees_exact": True,
+                "limits_deductibles_exact": True,
+                "sections_properly_separated": True,
+                "endorsements_warranties_exclusions_complete": True,
+                "header_term_and_cleanliness": True,
+            },
+            "critical_issues": [],
+            "advisory_notes": [],
+            "summary": "All Cover Note figures verified exact in rendered PDF.",
+        }
+
+    monkeypatch.setattr(proposal_pdf_service, "_call_openai_astra_json", _fake_agent1)
+    monkeypatch.setattr(proposal_audit_service, "_call_openai_audit_strict", _fake_agent2)
+
+    pkg = asyncio.run(
+        proposal_pdf_service.build_audited_proposal_package(
+            quote_text=SAMPLE_COVER_NOTE_TEXT,
+            client_name="Northstar Commercial Clinics Ltd.",
+            mode="review_draft",
+        )
+    )
+
+    assert len(agent1_calls) == 1  # No repair pass triggered
+    assert len(agent2_calls) == 1
+    audit = pkg["proposal_audit"]
+    assert audit["passed"] is True
+    assert audit["audit_status"] == "verified_clean"
+    assert audit["repair_passes_run"] == 0
+    assert audit["auto_fixed_issues"] == []
+    assert audit["remaining_issues"] == []
+
+
+def test_agent2_catch_and_single_pass_auto_repair(monkeypatch):
+    """
+    Task 5.2: Agent 1 initially omits endorsement PLM010.1 and misstates Laser deductible ($2,500 vs $5,000)
+    -> Agent 2 flags both -> Agent 1 runs 1 targeted patch pass -> final PDF contains fixed endorsement & deductible.
+    """
+    import asyncio
+    from app.core.config import settings
+    from app.services import proposal_audit_service, proposal_pdf_service
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-mock")
+    monkeypatch.setattr(settings, "PROPOSAL_AUDIT_ENABLED", True)
+    monkeypatch.setattr(settings, "PROPOSAL_AUDIT_MAX_REPAIR_PASSES", 1)
+
+    initial_bad_json = json.dumps({
+        "named_insured": "Northstar Commercial Clinics Ltd.",
+        "carrier_name": "Summit Commercial MGA",
+        "quote_or_policy_ref": "Q-884120",
+        "quotation_date": "Dec 18, 2026",
+        "policy_term_start": "Jan 11, 2027",
+        "policy_term_end": "Jan 11, 2028",
+        "coverage_sections": [
+            {
+                "section_title": "SECTION 4 - PROFESSIONAL LIABILITY",
+                "items": [
+                    {"coverage": "PLM008.1 Laser / IPL Treatment", "limit": "$2,000,000", "deductible": "$2,500", "premium": "$5,239"},
+                ],
+            }
+        ],
+        "payment_summary": {"policy_premium": "$5,239", "underwriter_fee": "$250"},
+        "conditions": ["Mandatory patch test prior to laser treatments."],
+        "notable_exclusions": ["Cyber exclusion."],
+        "subjectivities": ["Written confirmation to bind."],
+        "recommended_coverages": ["Standalone Cyber Liability."],
+        "broker_review_flags": [],
+    })
+
+    repaired_good_json = json.dumps({
+        "named_insured": "Northstar Commercial Clinics Ltd.",
+        "carrier_name": "Summit Commercial MGA",
+        "quote_or_policy_ref": "Q-884120",
+        "quotation_date": "Dec 18, 2026",
+        "policy_term_start": "Jan 11, 2027",
+        "policy_term_end": "Jan 11, 2028",
+        "coverage_sections": [
+            {
+                "section_title": "SECTION 4 - PROFESSIONAL LIABILITY",
+                "items": [
+                    {"coverage": "PLM008.1 Laser / IPL Treatment", "limit": "$2,000,000", "deductible": "$5,000", "premium": "$5,239"},
+                    {"coverage": "PLM010.1 Photographs Requirement Endorsement", "limit": "Per wording", "deductible": "—", "premium": "Included"},
+                ],
+            }
+        ],
+        "payment_summary": {"policy_premium": "$5,239", "underwriter_fee": "$250"},
+        "conditions": ["PLM008.1 Laser / IPL Mandatory Patch Test ($5,000 deductible).", "PLM010.1 Photographs Requirement Endorsement."],
+        "notable_exclusions": ["Cyber exclusion."],
+        "subjectivities": ["Written confirmation to bind."],
+        "recommended_coverages": ["Standalone Cyber Liability."],
+        "broker_review_flags": [],
+    })
+
+    agent1_step = {"n": 0}
+    agent2_step = {"n": 0}
+
+    async def _fake_agent1(system_prompt: str, user_prompt: str):
+        agent1_step["n"] += 1
+        return initial_bad_json if agent1_step["n"] == 1 else repaired_good_json
+
+    async def _fake_agent2(system_prompt: str, user_prompt: str):
+        agent2_step["n"] += 1
+        if agent2_step["n"] == 1:
+            return {
+                "_model": "gpt-6.3-astra",
+                "passed": False,
+                "checklist": {
+                    "math_and_fees_exact": True,
+                    "limits_deductibles_exact": False,
+                    "sections_properly_separated": True,
+                    "endorsements_warranties_exclusions_complete": False,
+                    "header_term_and_cleanliness": True,
+                },
+                "critical_issues": [
+                    {
+                        "code": "DEDUCTIBLE_MISMATCH_LASER",
+                        "severity": "critical",
+                        "field_or_section": "Section 4 — PLM008.1",
+                        "expected_from_cover_note": "$5,000 deductible",
+                        "found_in_pdf": "$2,500 deductible",
+                        "patch_instruction": "Update PLM008.1 Laser / IPL deductible from $2,500 to $5,000.",
+                    },
+                    {
+                        "code": "MISSING_ENDORSEMENT_PLM010",
+                        "severity": "major",
+                        "field_or_section": "Section 4 — Endorsements",
+                        "expected_from_cover_note": "PLM010.1 Photographs Requirement Endorsement",
+                        "found_in_pdf": "Omitted",
+                        "patch_instruction": "Add PLM010.1 Photographs Requirement Endorsement to Section 4 and Conditions.",
+                    },
+                ],
+                "advisory_notes": [],
+                "summary": "Found 2 E&O discrepancies requiring repair.",
+            }
+        return {
+            "_model": "gpt-6.3-astra",
+            "passed": True,
+            "checklist": {
+                "math_and_fees_exact": True,
+                "limits_deductibles_exact": True,
+                "sections_properly_separated": True,
+                "endorsements_warranties_exclusions_complete": True,
+                "header_term_and_cleanliness": True,
+            },
+            "critical_issues": [],
+            "advisory_notes": [],
+            "summary": "Repaired PDF verified clean against Cover Note.",
+        }
+
+    monkeypatch.setattr(proposal_pdf_service, "_call_openai_astra_json", _fake_agent1)
+    monkeypatch.setattr(proposal_audit_service, "_call_openai_audit_strict", _fake_agent2)
+
+    pkg = asyncio.run(
+        proposal_pdf_service.build_audited_proposal_package(
+            quote_text="Laser / IPL PLM008.1 $5,000 Deductible; PLM010.1 Photographs Requirement Endorsement; Jan 11, 2027 to Jan 11, 2028",
+            client_name="Northstar Commercial Clinics Ltd.",
+            mode="review_draft",
+        )
+    )
+
+    assert agent1_step["n"] == 2  # Initial + 1 repair pass
+    assert agent2_step["n"] == 2  # Initial audit + post-repair verification
+    audit = pkg["proposal_audit"]
+    assert audit["passed"] is True
+    assert audit["audit_status"] == "auto_fixed"
+    assert audit["repair_passes_run"] == 1
+    assert len(audit["auto_fixed_issues"]) == 2
+    assert audit["remaining_issues"] == []
+
+    # Verify final rendered PDF bytes actually contain the repaired values
+    doc = fitz.open(stream=pkg["pdf_bytes"], filetype="pdf")
+    full_txt = re.sub(r"\s+", " ", "\n".join(p.get_text("text", sort=True) for p in doc))
+    doc.close()
+    assert "$5,000" in full_txt
+    assert "PLM010.1" in full_txt
+
+
+def test_agent2_hard_loop_cap_stops_after_one_repair_pass(monkeypatch):
+    """Task 5.3: Even if Agent 2 keeps returning passed=False, loop stops strictly after 1 repair pass."""
+    import asyncio
+    from app.core.config import settings
+    from app.services import proposal_audit_service, proposal_pdf_service
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-mock")
+    monkeypatch.setattr(settings, "PROPOSAL_AUDIT_ENABLED", True)
+    monkeypatch.setattr(settings, "PROPOSAL_AUDIT_MAX_REPAIR_PASSES", 1)
+
+    sample_json = json.dumps({
+        "named_insured": "Northstar Commercial Clinics Ltd.",
+        "carrier_name": "Summit Commercial MGA",
+        "policy_term_start": "Jan 11, 2027",
+        "policy_term_end": "Jan 11, 2028",
+        "coverage_sections": [
+            {"section_title": "SECTION 1 - PROPERTY", "items": [{"coverage": "Contents", "limit": "$100,000", "deductible": "$1,000", "premium": "$1,000"}]}
+        ],
+        "payment_summary": {"policy_premium": "$1,000"},
+    })
+
+    agent1_calls = {"n": 0}
+    agent2_calls = {"n": 0}
+
+    async def _fake_agent1(system_prompt: str, user_prompt: str):
+        agent1_calls["n"] += 1
+        return sample_json
+
+    async def _always_fail_agent2(system_prompt: str, user_prompt: str):
+        agent2_calls["n"] += 1
+        return {
+            "_model": "gpt-6.3-astra",
+            "passed": False,
+            "checklist": {
+                "math_and_fees_exact": False,
+                "limits_deductibles_exact": True,
+                "sections_properly_separated": True,
+                "endorsements_warranties_exclusions_complete": True,
+                "header_term_and_cleanliness": True,
+            },
+            "critical_issues": [
+                {
+                    "code": "PERSISTENT_DEFECT",
+                    "severity": "critical",
+                    "field_or_section": "Payment Summary",
+                    "expected_from_cover_note": "$1,500",
+                    "found_in_pdf": "$1,000",
+                    "patch_instruction": "Verify premium total.",
+                }
+            ],
+            "advisory_notes": [],
+            "summary": "Unresolved premium discrepancy.",
+        }
+
+    monkeypatch.setattr(proposal_pdf_service, "_call_openai_astra_json", _fake_agent1)
+    monkeypatch.setattr(proposal_audit_service, "_call_openai_audit_strict", _always_fail_agent2)
+
+    pkg = asyncio.run(
+        proposal_pdf_service.build_audited_proposal_package(
+            quote_text="Contents $100,000; Jan 11, 2027 to Jan 11, 2028",
+            client_name="Northstar Commercial Clinics Ltd.",
+            mode="review_draft",
+        )
+    )
+
+    assert agent1_calls["n"] == 2  # Strictly 1 initial + 1 repair pass
+    assert agent2_calls["n"] == 2  # Strictly 1 initial + 1 post-repair check
+    audit = pkg["proposal_audit"]
+    assert audit["repair_passes_run"] == 1
+    assert audit["passed"] is False
+    assert audit["audit_status"] == "needs_review"
+    assert len(audit["remaining_issues"]) == 1
+    assert audit["remaining_issues"][0]["code"] == "PERSISTENT_DEFECT"
+
+
+def test_deterministic_pdf_readback_gate_catches_commission_meta_and_tbd_without_openai():
+    """Task 5.4: Deterministic PDF read-back catches commission, meta-text & TBD directly from PDF bytes."""
+    from app.services.proposal_audit_service import inspect_rendered_proposal_pdf
+
+    # Build a synthetic ReportLab PDF that intentionally leaks commission, meta-text, and TBD
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=letter)
+    c.setFont("Helvetica", 10)
+    c.drawString(40, 740, "PROPOSED POLICY TERM  TBD")
+    c.drawString(40, 720, "Broker's Commission: 15% ($1,407.75)")
+    c.drawString(40, 700, "Coverage inferred from the supplied text.")
+    c.drawString(40, 680, "Section  - Non Owned Automobile")
+    c.showPage()
+    c.save()
+
+    res = inspect_rendered_proposal_pdf(
+        rendered_pdf_bytes=buf.getvalue(),
+        cover_note_text="Quotation Date: December 18, 2026\nEffective Date: January 11, 2027",
+        proposal_data={"named_insured": "Northstar Commercial Clinics Ltd."},
+        mode="review_draft",
+    )
+    codes = {i["code"] for i in res["deterministic_issues"]}
+    assert "PDF_COMMISSION_LEAKAGE" in codes
+    assert "PDF_AI_META_LEAKAGE" in codes
+    assert "PDF_POLICY_TERM_TBD" in codes
+    assert "PDF_DROPPED_ROMAN_NUMERAL" in codes
+
+
+def test_agent2_timeout_and_refusal_degrade_gracefully(monkeypatch):
+    """Task 5.5: Agent 2 timeout or refusal still returns validated PDF with audit_status='error'."""
+    import asyncio
+    import httpx
+    from app.core.config import settings
+    from app.services import proposal_audit_service, proposal_pdf_service
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-mock")
+    monkeypatch.setattr(settings, "PROPOSAL_AUDIT_ENABLED", True)
+
+    sample_json = json.dumps({
+        "named_insured": "Northstar Commercial Clinics Ltd.",
+        "carrier_name": "Summit Commercial MGA",
+        "policy_term_start": "Jan 11, 2027",
+        "policy_term_end": "Jan 11, 2028",
+        "coverage_sections": [
+            {"section_title": "SECTION 1 - PROPERTY", "items": [{"coverage": "Contents", "limit": "$100,000", "deductible": "$1,000", "premium": "$1,000"}]}
+        ],
+        "payment_summary": {"policy_premium": "$1,000"},
+    })
+
+    async def _fake_agent1(system_prompt: str, user_prompt: str):
+        return sample_json
+
+    async def _timeout_agent2(system_prompt: str, user_prompt: str):
+        raise httpx.ReadTimeout("Simulated OpenAI audit timeout")
+
+    monkeypatch.setattr(proposal_pdf_service, "_call_openai_astra_json", _fake_agent1)
+    monkeypatch.setattr(proposal_audit_service, "_call_openai_audit_strict", _timeout_agent2)
+
+    pkg_timeout = asyncio.run(
+        proposal_pdf_service.build_audited_proposal_package(
+            quote_text="Contents $100,000; Jan 11, 2027 to Jan 11, 2028",
+            client_name="Northstar Commercial Clinics Ltd.",
+            mode="review_draft",
+        )
+    )
+    assert pkg_timeout["pdf_bytes"].startswith(b"%PDF")
+    assert pkg_timeout["proposal_audit"]["audit_status"] == "error"
+    assert any(f["code"] == "AUDIT_AGENT_UNAVAILABLE" for f in pkg_timeout["proposal_data"]["broker_review_flags"])
+
+    # Also verify explicit API refusal degrades gracefully
+    async def _refusal_agent2(system_prompt: str, user_prompt: str):
+        return {"_refusal": "Policy refusal test", "_model": "gpt-6.3-astra"}
+
+    monkeypatch.setattr(proposal_audit_service, "_call_openai_audit_strict", _refusal_agent2)
+    pkg_refusal = asyncio.run(
+        proposal_pdf_service.build_audited_proposal_package(
+            quote_text="Contents $100,000; Jan 11, 2027 to Jan 11, 2028",
+            client_name="Northstar Commercial Clinics Ltd.",
+            mode="review_draft",
+        )
+    )
+    assert pkg_refusal["pdf_bytes"].startswith(b"%PDF")
+    assert pkg_refusal["proposal_audit"]["audit_status"] == "error"
+    assert "refusal" in (pkg_refusal["proposal_audit"].get("error") or "").lower()
+
