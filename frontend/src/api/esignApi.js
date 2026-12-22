@@ -129,6 +129,13 @@ export const esignApi = {
     });
   },
 
+  async applyAuditActions(requestId, payload) {
+    return apiRequest(`/esign/requests/${requestId}/audit-actions`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   async fetchBlankPdfArrayBuffer(requestId) {
     const blob = await apiRequest(`/esign/requests/${requestId}/blank.pdf`, {
       responseType: 'blob',

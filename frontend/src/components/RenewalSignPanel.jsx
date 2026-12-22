@@ -189,6 +189,10 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
 
   const [showAdvisoryFlags, setShowAdvisoryFlags] = useState(false);
   const [showAuditDetails, setShowAuditDetails] = useState(false);
+  const [showDismissedAudit, setShowDismissedAudit] = useState(false);
+  const [selectedAuditIds, setSelectedAuditIds] = useState([]);
+  const [auditIssueNotes, setAuditIssueNotes] = useState({});
+  const [applyingAuditAction, setApplyingAuditAction] = useState(false);
   const [regeneratingPdf, setRegeneratingPdf] = useState(false);
   const [pdfVersion, setPdfVersion] = useState(0);
   const [proposalMetaEdit, setProposalMetaEdit] = useState({
@@ -248,6 +252,9 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     });
     setShowAdvisoryFlags(false);
     setShowAuditDetails(false);
+    setShowDismissedAudit(false);
+    setSelectedAuditIds([]);
+    setAuditIssueNotes({});
     if (req?.proposal_metadata) {
       setProposalMetaEdit({
         named_insured: req.proposal_metadata.named_insured || '',
@@ -282,6 +289,77 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
       setError(err.message || 'Failed to regenerate PDF.');
     } finally {
       setRegeneratingPdf(false);
+    }
+  };
+
+  const handleToggleAuditSelect = (issueId) => {
+    setSelectedAuditIds((prev) =>
+      prev.includes(issueId) ? prev.filter((id) => id !== issueId) : [...prev, issueId]
+    );
+  };
+
+  const handleDismissAuditIssues = async (issueIds = []) => {
+    if (!selectedReq) return;
+    setApplyingAuditAction(true);
+    setError(null);
+    try {
+      const updated = await esignApi.applyAuditActions(selectedReq.id, {
+        action: 'dismiss',
+        issue_ids: issueIds,
+        per_issue_notes: auditIssueNotes,
+      });
+      syncSelectedRequest(updated);
+      await loadTemplatesAndRequests();
+      setSuccessMsg(
+        issueIds.length === 1
+          ? 'Dismissed audit item and logged in E&O audit trail.'
+          : 'Dismissed remaining audit items and logged in E&O audit trail.'
+      );
+    } catch (err) {
+      setError(err.message || 'Failed to dismiss audit item.');
+    } finally {
+      setApplyingAuditAction(false);
+    }
+  };
+
+  const handleReopenAuditIssue = async (issueId) => {
+    if (!selectedReq) return;
+    setApplyingAuditAction(true);
+    setError(null);
+    try {
+      const updated = await esignApi.applyAuditActions(selectedReq.id, {
+        action: 'reopen',
+        issue_ids: [issueId],
+      });
+      syncSelectedRequest(updated);
+      await loadTemplatesAndRequests();
+    } catch (err) {
+      setError(err.message || 'Failed to restore audit item.');
+    } finally {
+      setApplyingAuditAction(false);
+    }
+  };
+
+  const handleApplySelectedAuditFixes = async () => {
+    if (!selectedReq || selectedAuditIds.length === 0) return;
+    setApplyingAuditAction(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const count = selectedAuditIds.length;
+      const updated = await esignApi.applyAuditActions(selectedReq.id, {
+        action: 'apply_fixes',
+        issue_ids: selectedAuditIds,
+        per_issue_notes: auditIssueNotes,
+      });
+      syncSelectedRequest(updated);
+      setPdfVersion((v) => v + 1);
+      await loadTemplatesAndRequests();
+      setSuccessMsg(`Applied targeted AI fix for ${count} selected E&O item${count === 1 ? '' : 's'} and refreshed the PDF preview.`);
+    } catch (err) {
+      setError(err.message || 'Failed to apply selected fixes.');
+    } finally {
+      setApplyingAuditAction(false);
     }
   };
 
@@ -1096,33 +1174,20 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
             </div>
           </div>
 
-          {/* Independent Agent 2 Side-by-Side E&O Audit Badge (Broker-Only) */}
+          {/* Interactive Agent 2 Side-by-Side E&O Audit Card (Broker-Only) */}
           {selectedReq.proposal_audit && (() => {
             const audit = selectedReq.proposal_audit;
             const auditStatus = String(audit.audit_status || 'verified_clean').toLowerCase();
             const autoFixed = Array.isArray(audit.auto_fixed_issues) ? audit.auto_fixed_issues : [];
-            const remaining = Array.isArray(audit.remaining_issues) ? audit.remaining_issues : [];
-            const isClean = auditStatus === 'verified_clean' && remaining.length === 0;
-            const isAutoFixed = auditStatus === 'auto_fixed' && remaining.length === 0;
+            const remainingAll = Array.isArray(audit.remaining_issues) ? audit.remaining_issues : [];
+            const openItems = remainingAll.filter((i) => (i.resolution_status || 'open') === 'open');
+            const dismissedItems = remainingAll.filter((i) => i.resolution_status === 'dismissed');
+            const manuallyFixedItems = remainingAll.filter((i) => i.resolution_status === 'fixed');
+            const allFixedHistory = [...autoFixed, ...manuallyFixedItems];
             const isError = auditStatus === 'error';
+            const allCleared = !isError && openItems.length === 0;
 
-            const theme = isClean
-              ? {
-                  bg: '#F0FDF4',
-                  border: '#86EFAC',
-                  badgeBg: '#16A34A',
-                  text: '#166534',
-                  title: 'E&O Audited — Verified Clean',
-                }
-              : isAutoFixed
-              ? {
-                  bg: '#EFF6FF',
-                  border: '#93C5FD',
-                  badgeBg: '#0284C7',
-                  text: '#0C4A6E',
-                  title: `E&O Audited — Auto-Fixed ${autoFixed.length} Issue${autoFixed.length === 1 ? '' : 's'}`,
-                }
-              : isError
+            const theme = isError
               ? {
                   bg: '#FFFBEB',
                   border: '#FCD34D',
@@ -1130,12 +1195,36 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                   text: '#92400E',
                   title: 'E&O Audit — AI Check Unavailable (Review Manually)',
                 }
-              : {
+              : openItems.length > 0
+              ? {
                   bg: '#FEF2F2',
                   border: '#FCA5A5',
                   badgeBg: '#DC2626',
                   text: '#991B1B',
-                  title: `E&O Audit — ${remaining.length} Unresolved Item${remaining.length === 1 ? '' : 's'} Need Review`,
+                  title: `E&O Audit — ${openItems.length} Item${openItems.length === 1 ? '' : 's'} to Review`,
+                }
+              : allFixedHistory.length > 0 && dismissedItems.length === 0
+              ? {
+                  bg: '#EFF6FF',
+                  border: '#93C5FD',
+                  badgeBg: '#0284C7',
+                  text: '#0C4A6E',
+                  title: `E&O Audited — Auto-Fixed ${allFixedHistory.length} Issue${allFixedHistory.length === 1 ? '' : 's'}`,
+                }
+              : dismissedItems.length > 0 || manuallyFixedItems.length > 0
+              ? {
+                  bg: '#F0FDF4',
+                  border: '#86EFAC',
+                  badgeBg: '#16A34A',
+                  text: '#166534',
+                  title: 'E&O Audited — All Items Cleared',
+                }
+              : {
+                  bg: '#F0FDF4',
+                  border: '#86EFAC',
+                  badgeBg: '#16A34A',
+                  text: '#166534',
+                  title: 'E&O Audited — Verified Clean',
                 };
 
             return (
@@ -1163,70 +1252,199 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
                         borderRadius: '999px',
                       }}
                     >
-                      {isClean || isAutoFixed ? <CheckCircle2 size={12} /> : <AlertTriangle size={12} />}
+                      {allCleared ? <CheckCircle2 size={12} /> : <AlertTriangle size={12} />}
                       <span>{theme.title}</span>
                     </span>
                     {audit.summary && (
                       <span style={{ fontSize: '12px', color: theme.text, fontWeight: 600 }}>
-                        {audit.summary}
+                        {allCleared && dismissedItems.length > 0
+                          ? `All findings reviewed (${allFixedHistory.length} fixed, ${dismissedItems.length} dismissed).`
+                          : audit.summary}
                       </span>
                     )}
                   </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                     {audit.page_count > 0 && (
                       <span style={{ fontSize: '11px', color: '#64748B', fontWeight: 600 }}>
                         {audit.page_count} page{audit.page_count === 1 ? '' : 's'} · {audit.engine || 'Agent 2'}
                       </span>
                     )}
-                    {autoFixed.length > 0 && (
+                    {allFixedHistory.length > 0 && (
                       <button
                         type="button"
                         onClick={() => setShowAuditDetails((p) => !p)}
                         className="btn btn-secondary btn-sm"
                         style={{ fontSize: '11px', padding: '3px 9px' }}
                       >
-                        {showAuditDetails ? 'Hide Auto-Fix Log' : `Show ${autoFixed.length} Auto-Fixed`}
+                        {showAuditDetails ? 'Hide Fix History' : `Fixed (${allFixedHistory.length})`}
+                      </button>
+                    )}
+                    {dismissedItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowDismissedAudit((p) => !p)}
+                        className="btn btn-secondary btn-sm"
+                        style={{ fontSize: '11px', padding: '3px 9px' }}
+                      >
+                        {showDismissedAudit ? `Hide Dismissed (${dismissedItems.length})` : `Dismissed (${dismissedItems.length})`}
                       </button>
                     )}
                   </div>
                 </div>
 
-                {/* Auto-fixed details (collapsible) */}
-                {showAuditDetails && autoFixed.length > 0 && (
+                {/* Interactive Action Toolbar when Open Items Exist */}
+                {openItems.length > 0 && (
+                  <div
+                    style={{
+                      marginTop: '8px',
+                      paddingTop: '8px',
+                      borderTop: `1px dashed ${theme.border}`,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                      <span style={{ fontSize: '11.5px', color: '#7F1D1D', fontWeight: 600 }}>
+                        Check items to auto-patch with AI, or click <strong>Ignore</strong> to dismiss acceptable quirks.
+                      </span>
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          disabled={applyingAuditAction || selectedAuditIds.length === 0}
+                          onClick={handleApplySelectedAuditFixes}
+                          className="btn btn-primary btn-sm"
+                          style={{ fontSize: '11.5px', padding: '4px 10px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                        >
+                          <Sparkles size={12} />
+                          <span>
+                            {applyingAuditAction
+                              ? 'Applying...'
+                              : `Apply Selected Fixes (${selectedAuditIds.length})`}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={applyingAuditAction}
+                          onClick={() => handleDismissAuditIssues(openItems.map((i) => i.id))}
+                          className="btn btn-secondary btn-sm"
+                          style={{ fontSize: '11.5px', padding: '4px 10px' }}
+                        >
+                          Ignore All Remaining
+                        </button>
+                      </div>
+                    </div>
+
+                    {openItems.map((iss, idx) => {
+                      const itemId = iss.id || `issue_${idx}`;
+                      const checked = selectedAuditIds.includes(itemId);
+                      return (
+                        <div
+                          key={itemId}
+                          style={{
+                            padding: '8px 10px',
+                            borderRadius: '7px',
+                            background: '#FFFFFF',
+                            border: `1px solid ${checked ? '#2563EB' : '#FCA5A5'}`,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '5px',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px' }}>
+                            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', cursor: 'pointer', flex: 1, fontSize: '12px', color: '#991B1B', lineHeight: 1.4 }}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => handleToggleAuditSelect(itemId)}
+                                style={{ marginTop: '3px', accentColor: '#2563EB' }}
+                              />
+                              <div>
+                                <div>
+                                  <strong>[{iss.code}] {iss.field_or_section}</strong>
+                                </div>
+                                {iss.expected_from_cover_note && (
+                                  <div><strong>Cover Note:</strong> {iss.expected_from_cover_note}</div>
+                                )}
+                                {iss.found_in_pdf && (
+                                  <div><strong>Found in PDF:</strong> {iss.found_in_pdf}</div>
+                                )}
+                              </div>
+                            </label>
+                            <button
+                              type="button"
+                              disabled={applyingAuditAction}
+                              onClick={() => handleDismissAuditIssues([itemId])}
+                              className="btn btn-secondary btn-sm"
+                              style={{ fontSize: '11px', padding: '3px 9px', flexShrink: 0 }}
+                              title="Mark this item as reviewed & acceptable"
+                            >
+                              Ignore
+                            </button>
+                          </div>
+                          <div style={{ paddingLeft: '22px' }}>
+                            <input
+                              type="text"
+                              className="form-input"
+                              style={{ fontSize: '11px', padding: '3px 8px', background: '#F8FAFC' }}
+                              value={auditIssueNotes[itemId] || ''}
+                              onChange={(e) => setAuditIssueNotes((prev) => ({ ...prev, [itemId]: e.target.value }))}
+                              placeholder="Optional broker note (e.g. Confirmed accurate — building skips 4th floor, or guidance for AI fix)..."
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Fixed history drawer (collapsible) */}
+                {showAuditDetails && allFixedHistory.length > 0 && (
                   <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: `1px dashed ${theme.border}`, display: 'flex', flexDirection: 'column', gap: '5px' }}>
-                    {autoFixed.map((iss, idx) => (
-                      <div key={`fix_${iss.code}_${idx}`} style={{ fontSize: '11.5px', color: '#0C4A6E', lineHeight: 1.4 }}>
+                    {allFixedHistory.map((iss, idx) => (
+                      <div key={`fix_${iss.id || iss.code}_${idx}`} style={{ fontSize: '11.5px', color: '#0C4A6E', lineHeight: 1.4 }}>
                         <strong>✓ [{iss.code}] {iss.field_or_section}:</strong> {iss.patch_instruction || iss.expected_from_cover_note}
+                        {iss.broker_note ? ` — Note: ${iss.broker_note}` : ''}
                       </div>
                     ))}
                   </div>
                 )}
 
-                {/* Unresolved remaining issues (expanded automatically so broker sees them immediately) */}
-                {remaining.length > 0 && (
-                  <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: `1px dashed ${theme.border}`, display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    {remaining.map((iss, idx) => (
+                {/* Dismissed items drawer (collapsible with Restore button) */}
+                {showDismissedAudit && dismissedItems.length > 0 && (
+                  <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: `1px dashed ${theme.border}`, display: 'flex', flexDirection: 'column', gap: '5px' }}>
+                    {dismissedItems.map((iss, idx) => (
                       <div
-                        key={`rem_${iss.code}_${idx}`}
+                        key={`dis_${iss.id || iss.code}_${idx}`}
                         style={{
-                          padding: '6px 10px',
-                          borderRadius: '7px',
-                          background: '#FFFFFF',
-                          border: '1px solid #FCA5A5',
-                          fontSize: '12px',
-                          color: '#991B1B',
-                          lineHeight: 1.4,
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '10px',
+                          padding: '5px 8px',
+                          borderRadius: '6px',
+                          background: 'rgba(255,255,255,0.75)',
+                          border: '1px solid #CBD5E1',
+                          fontSize: '11.5px',
+                          color: '#475569',
                         }}
                       >
                         <div>
-                          <strong>[{iss.code}] {iss.field_or_section}</strong>
+                          <span style={{ textDecoration: 'line-through', fontWeight: 700 }}>
+                            [{iss.code}] {iss.field_or_section}
+                          </span>
+                          {iss.broker_note && <span style={{ marginLeft: '6px', color: '#334155' }}>— {iss.broker_note}</span>}
+                          {iss.resolved_by && <span style={{ marginLeft: '6px', fontSize: '10.5px', color: '#64748B' }}>({iss.resolved_by})</span>}
                         </div>
-                        {iss.expected_from_cover_note && (
-                          <div><strong>Cover Note:</strong> {iss.expected_from_cover_note}</div>
-                        )}
-                        {iss.found_in_pdf && (
-                          <div><strong>Found in PDF:</strong> {iss.found_in_pdf}</div>
-                        )}
+                        <button
+                          type="button"
+                          disabled={applyingAuditAction}
+                          onClick={() => handleReopenAuditIssue(iss.id)}
+                          className="btn btn-secondary btn-sm"
+                          style={{ fontSize: '10.5px', padding: '2px 8px', flexShrink: 0 }}
+                        >
+                          Restore
+                        </button>
                       </div>
                     ))}
                   </div>

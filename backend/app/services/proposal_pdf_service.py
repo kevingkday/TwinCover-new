@@ -1136,7 +1136,11 @@ async def build_audited_proposal_package(
          re-validation, PDF re-render, and post-repair verification audit.
     Never blocks delivery on Agent 2 API timeout/refusal.
     """
-    from app.services.proposal_audit_service import audit_rendered_proposal_with_astra
+    from app.services.proposal_audit_service import (
+        audit_rendered_proposal_with_astra,
+        enrich_audit_issues,
+        recompute_audit_resolution_state,
+    )
 
     def _emit(stage: str, pct: int, label: str) -> None:
         if progress_callback:
@@ -1276,19 +1280,27 @@ async def build_audited_proposal_package(
     else:
         resolved_status = "needs_review"
 
-    proposal_audit = {
+    # Deduplicate broker_review_flags against remaining_issues codes so the same finding isn't repeated twice
+    remaining_codes_upper = {str(i.get("code") or "").upper() for i in remaining_issues if i.get("code")}
+    if remaining_codes_upper and proposal_data.get("broker_review_flags"):
+        proposal_data["broker_review_flags"] = [
+            f for f in proposal_data["broker_review_flags"]
+            if str(f.get("code") or "").upper() not in remaining_codes_upper
+        ]
+
+    proposal_audit = recompute_audit_resolution_state({
         "audit_status": resolved_status,
         "engine": final_audit.get("model_used") or "deterministic",
         "page_count": final_audit.get("page_count") or 0,
         "passed": len(remaining_issues) == 0 and resolved_status != "error",
         "repair_passes_run": repair_passes_run,
         "checklist": final_audit.get("checklist") or {},
-        "auto_fixed_issues": auto_fixed_issues,
-        "remaining_issues": remaining_issues,
+        "auto_fixed_issues": enrich_audit_issues(auto_fixed_issues, default_status="fixed"),
+        "remaining_issues": enrich_audit_issues(remaining_issues, default_status="open"),
         "advisory_notes": (final_audit.get("advisory_notes") or [])[:5],
         "summary": final_audit.get("summary") or "",
         "error": final_audit.get("error"),
-    }
+    })
 
     return {
         "proposal_data": proposal_data,

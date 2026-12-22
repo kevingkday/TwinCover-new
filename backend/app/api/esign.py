@@ -38,6 +38,7 @@ from app.models.entities import (
 from app.schemas.schemas import (
     CarrierFormTemplateResponse,
     GenerateProposalFromQuoteRequest,
+    ProposalAuditActionRequest,
     PublicSignaturePageResponse,
     PublicSignatureSubmitRequest,
     RegenerateProposalPdfRequest,
@@ -53,6 +54,12 @@ from app.services.proposal_pdf_service import (
     extract_proposal_data_from_quote,
     extract_text_from_pdf_bytes,
     generate_proposal_pdf,
+    repair_proposal_data_from_audit,
+)
+from app.services.proposal_audit_service import (
+    enrich_audit_issues,
+    inspect_rendered_proposal_pdf,
+    recompute_audit_resolution_state,
 )
 
 logger = logging.getLogger(__name__)
@@ -98,7 +105,9 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
     proposal_audit = None
     if getattr(req, "proposal_audit_json", None):
         try:
-            proposal_audit = json.loads(req.proposal_audit_json)
+            raw_audit = json.loads(req.proposal_audit_json)
+            if isinstance(raw_audit, dict):
+                proposal_audit = recompute_audit_resolution_state(raw_audit)
         except Exception:
             proposal_audit = None
 
@@ -1007,6 +1016,186 @@ def regenerate_proposal_pdf_without_llm(
     req.proposal_audit_json = json.dumps(updated_audit)
     req.legal_notice_text = legal_notice
     req.title = f"Proposed Summary of Coverage{' (Review Draft)' if is_review_draft else ''} — {validated.get('named_insured') or 'Client'}"[:250]
+    db.commit()
+    db.refresh(req)
+
+    return _serialize_request(req, db)
+
+
+@router.post("/requests/{request_id}/audit-actions", response_model=SignatureRequestResponse)
+async def apply_proposal_audit_actions(
+    request_id: int,
+    payload: ProposalAuditActionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Interactive broker triage on E&O Audit findings (persisted to `proposal_audit_json`):
+    - `dismiss`: Mark selected issue_ids (or all open items if issue_ids is empty) as `"dismissed"`
+      with optional `broker_note`. Instant (<50ms, no LLM call).
+    - `reopen`: Flip dismissed issue_ids back to `"open"`. Instant (<50ms, no LLM call).
+    - `apply_fixes`: Run a single targeted Agent 1 patch pass for ONLY the broker-selected issue_ids,
+      re-validate, re-render the ReportLab PDF, and mark those items `"fixed"`.
+    """
+    req = (
+        db.query(SignatureRequest)
+        .filter(SignatureRequest.id == request_id, SignatureRequest.broker_id == current_user.id)
+        .first()
+    )
+    if not req:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Proposal request not found.")
+    if req.status == "signed":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot modify audit status on a signed document.")
+    if not getattr(req, "proposal_audit_json", None):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No E&O audit record found on this document.")
+
+    action = (payload.action or "").strip().lower()
+    if action not in ("dismiss", "reopen", "apply_fixes"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid audit action. Use dismiss, reopen, or apply_fixes.")
+
+    audit = recompute_audit_resolution_state(json.loads(req.proposal_audit_json))
+    remaining = audit.get("remaining_issues") or []
+    now_iso = datetime.now(timezone.utc).isoformat()
+    actor = (current_user.full_name or current_user.email or "Broker").strip()
+    target_ids = set(payload.issue_ids or [])
+    per_notes = payload.per_issue_notes or {}
+
+    if action == "dismiss":
+        for item in remaining:
+            if (not target_ids and item.get("resolution_status") == "open") or (item.get("id") in target_ids):
+                item["resolution_status"] = "dismissed"
+                note = (per_notes.get(item["id"]) or payload.broker_note or "").strip() or None
+                if note:
+                    item["broker_note"] = note
+                item["resolved_at"] = now_iso
+                item["resolved_by"] = actor
+        audit["remaining_issues"] = remaining
+        audit = recompute_audit_resolution_state(audit)
+        req.proposal_audit_json = json.dumps(audit)
+        db.commit()
+        db.refresh(req)
+        return _serialize_request(req, db)
+
+    if action == "reopen":
+        if not target_ids:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select at least one issue_id to reopen.")
+        for item in remaining:
+            if item.get("id") in target_ids:
+                item["resolution_status"] = "open"
+                item["resolved_at"] = None
+                item["resolved_by"] = None
+        audit["remaining_issues"] = remaining
+        audit = recompute_audit_resolution_state(audit)
+        req.proposal_audit_json = json.dumps(audit)
+        db.commit()
+        db.refresh(req)
+        return _serialize_request(req, db)
+
+    # action == "apply_fixes"
+    if not target_ids:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select at least one audit issue to fix.")
+    if not getattr(req, "proposal_data_json", None):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing saved proposal data required to apply fixes.")
+
+    selected_issues = [
+        dict(item)
+        for item in remaining
+        if item.get("id") in target_ids and item.get("resolution_status") != "dismissed"
+    ]
+    if not selected_issues:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No open/selected issues found to fix.")
+
+    extra_instr = (payload.broker_instructions or "").strip()
+    for iss in selected_issues:
+        note = (per_notes.get(iss["id"]) or payload.broker_note or "").strip()
+        if note:
+            iss["patch_instruction"] = f"{iss.get('patch_instruction', '')} Broker guidance: {note}".strip()
+        if extra_instr:
+            iss["patch_instruction"] = f"{iss.get('patch_instruction', '')} {extra_instr}".strip()
+
+    pdata = json.loads(req.proposal_data_json)
+    quote_filename = pdata.get("_quote_filename") or ""
+    cover_note_saved = pdata.get("_cover_note_text") or ""
+    effective_mode = (pdata.get("_mode") or ("review_draft" if "REVIEW_DRAFT" in (req.blank_pdf_filename or "").upper() else "bind_ready")).strip().lower()
+    is_review_draft = effective_mode == "review_draft"
+
+    pay = pdata.get("payment_summary") or {}
+    broker_fee_val = 0.0
+    if pay.get("brokerage_fee"):
+        from app.services.quote_summary_validator import parse_currency
+        broker_fee_val = parse_currency(pay.get("brokerage_fee")) or 0.0
+
+    patched_data = await repair_proposal_data_from_audit(
+        cover_note_text=cover_note_saved,
+        current_proposal_data=pdata,
+        critical_issues=selected_issues,
+        brokerage_fee=broker_fee_val,
+        quote_filename=quote_filename or None,
+    )
+
+    agency_name = (current_user.agency_name or "").strip()
+    if not agency_name or agency_name.lower() == "twincover commercial advisors":
+        agency_name = "Ocean Falls Insurance Services Limited"
+
+    proposal_pdf_bytes = generate_proposal_pdf(
+        proposal_data=patched_data,
+        agency_name=agency_name,
+        broker_name=current_user.full_name or "Kevin Day",
+        broker_email=current_user.email or "kevin@oceanfallsinsurance.com",
+        quote_filename=quote_filename or None,
+        review_only=is_review_draft,
+        mode=effective_mode,
+    )
+
+    esign_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{req.submission_id}", "esign")
+    os.makedirs(esign_dir, exist_ok=True)
+    safe_client = re.sub(r"[^a-zA-Z0-9._-]", "_", (patched_data.get("named_insured") or "Client"))[:40]
+    suffix = "_REVIEW_DRAFT" if is_review_draft else ""
+    out_filename = f"Proposed_Summary_of_Coverage_{safe_client}{suffix}.pdf"
+    new_path = os.path.join(esign_dir, f"proposal_{uuid.uuid4().hex[:10]}_{out_filename}")
+    with open(new_path, "wb") as f:
+        f.write(proposal_pdf_bytes)
+
+    fields_schema, _is_acro, legal_notice = pdf_esign_service.extract_acroform_fields(proposal_pdf_bytes)
+    for f_item in fields_schema:
+        low = f"{f_item.get('name', '')} {f_item.get('label', '')}".lower()
+        if req.signer_name and ("print name" in low or "printed_name" in low):
+            f_item["value"] = req.signer_name
+        elif req.signer_position and "position" in low:
+            f_item["value"] = req.signer_position
+
+    # Mark ONLY the selected issues as "fixed"; leave dismissed and unselected items untouched
+    for item in remaining:
+        if item.get("id") in target_ids and item.get("resolution_status") != "dismissed":
+            item["resolution_status"] = "fixed"
+            note = (per_notes.get(item["id"]) or payload.broker_note or "").strip() or None
+            if note:
+                item["broker_note"] = note
+            item["resolved_at"] = now_iso
+            item["resolved_by"] = actor
+
+    det_after = inspect_rendered_proposal_pdf(
+        rendered_pdf_bytes=proposal_pdf_bytes,
+        cover_note_text=cover_note_saved,
+        proposal_data=patched_data,
+        mode=effective_mode,
+    )
+    audit["page_count"] = det_after["page_count"]
+    audit["remaining_issues"] = remaining
+    audit = recompute_audit_resolution_state(audit)
+
+    persisted = dict(patched_data)
+    persisted["_mode"] = effective_mode
+    persisted["_quote_filename"] = quote_filename
+    persisted["_cover_note_text"] = cover_note_saved
+
+    req.blank_pdf_path = new_path
+    req.blank_pdf_filename = out_filename
+    req.fields_schema_json = json.dumps(fields_schema)
+    req.broker_review_flags_json = json.dumps(patched_data.get("broker_review_flags") or [])
+    req.proposal_data_json = json.dumps(persisted)
+    req.proposal_audit_json = json.dumps(audit)
+    req.legal_notice_text = legal_notice
     db.commit()
     db.refresh(req)
 

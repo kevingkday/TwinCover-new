@@ -898,3 +898,11 @@ class RegenerateProposalPdfRequest(BaseModel):
     carrier_name: Optional[str] = None
     quote_or_policy_ref: Optional[str] = None
     mode: Optional[str] = None  # "review_draft" | "bind_ready"
+
+
+class ProposalAuditActionRequest(BaseModel):
+    action: str  # "dismiss" | "reopen" | "apply_fixes"
+    issue_ids: List[str] = []
+    broker_note: Optional[str] = None
+    broker_instructions: Optional[str] = None
+    per_issue_notes: Optional[Dict[str, str]] = None

@@ -103,6 +103,71 @@ _META_LEAK_PHRASES = (
 )
 
 
+def enrich_audit_issues(
+    issues: Optional[List[Dict[str, Any]]],
+    default_status: str = "open",
+) -> List[Dict[str, Any]]:
+    """
+    Ensure every audit issue carries a deterministic stable `id` and broker triage fields:
+    `resolution_status` ("open" | "dismissed" | "fixed"), `broker_note`, `resolved_at`, `resolved_by`.
+    """
+    enriched: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for idx, raw in enumerate(issues or [], start=1):
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        raw_id = str(item.get("id") or "").strip()
+        if not raw_id:
+            code_slug = re.sub(r"[^a-z0-9]+", "_", str(item.get("code") or "issue").lower()).strip("_")[:36] or "issue"
+            raw_id = f"{code_slug}_{idx}"
+        while raw_id in seen_ids:
+            raw_id = f"{raw_id}_{idx}"
+        seen_ids.add(raw_id)
+        item["id"] = raw_id
+        status_val = str(item.get("resolution_status") or default_status).strip().lower()
+        if status_val not in ("open", "dismissed", "fixed"):
+            status_val = default_status
+        item["resolution_status"] = status_val
+        item.setdefault("broker_note", None)
+        item.setdefault("resolved_at", None)
+        item.setdefault("resolved_by", None)
+        enriched.append(item)
+    return enriched
+
+
+def recompute_audit_resolution_state(audit: Dict[str, Any]) -> Dict[str, Any]:
+    """Recompute `open_count`, `dismissed_count`, `fixed_count`, and `all_resolved` on an audit dict."""
+    out = dict(audit or {})
+    remaining = enrich_audit_issues(out.get("remaining_issues"), default_status="open")
+    auto_fixed = enrich_audit_issues(out.get("auto_fixed_issues"), default_status="fixed")
+    out["remaining_issues"] = remaining
+    out["auto_fixed_issues"] = auto_fixed
+
+    open_items = [i for i in remaining if i.get("resolution_status") == "open"]
+    dismissed_items = [i for i in remaining if i.get("resolution_status") == "dismissed"]
+    manually_fixed_items = [i for i in remaining if i.get("resolution_status") == "fixed"]
+
+    out["open_count"] = len(open_items)
+    out["dismissed_count"] = len(dismissed_items)
+    out["fixed_count"] = len(auto_fixed) + len(manually_fixed_items)
+
+    raw_status = str(out.get("audit_status") or "verified_clean").lower()
+    if raw_status == "error":
+        out["all_resolved"] = False
+        out["passed"] = False
+    else:
+        out["all_resolved"] = len(open_items) == 0
+        out["passed"] = len(open_items) == 0
+        if len(open_items) > 0:
+            out["audit_status"] = "needs_review"
+        elif out["fixed_count"] > 0 and len(dismissed_items) == 0:
+            out["audit_status"] = "auto_fixed"
+        else:
+            out["audit_status"] = "verified_clean"
+    return out
+
+
 def extract_rendered_pdf_pages(rendered_pdf_bytes: bytes) -> Dict[str, Any]:
     """Read back the actual rendered ReportLab PDF bytes page-by-page using PyMuPDF."""
     if not rendered_pdf_bytes or fitz is None:
@@ -438,10 +503,17 @@ async def audit_rendered_proposal_with_astra(
         "5. header_term_and_cleanliness: Are Named Insured, Quote/Policy Ref, concise Insurer/MGA (<=80 chars), "
         "and Policy Term accurate and unclipped, with zero wording-appendix bloat, zero AI meta-commentary, "
         "and zero broker commission leakage?\n\n"
-        "RULES:\n"
+        "RULES — MATERIAL E&O DEFECTS ONLY (ZERO FALSE POSITIVES):\n"
         "- Set `passed` to true ONLY if `critical_issues` is empty.\n"
-        "- Only add items to `critical_issues` when there is a real factual discrepancy, omission, math error, "
-        "misclassification, or leakage between the Cover Note and the rendered PDF. Do NOT nitpick styling.\n"
+        "- Reserve `critical_issues` STRICTLY for material E&O defects: wrong premium/fee/total, wrong "
+        "limit/deductible/SIR/co-insurance, missing Cover Note endorsement/exclusion/warranty/retro date, "
+        "wrong or clipped policy term, Equipment Breakdown mislabeled as general BI, or commission/AI meta-text leakage.\n"
+        "- Do NOT flag any of the following as `critical_issues` (put in `advisory_notes` only if worth noting):\n"
+        "  * Unit/suite numbers vs. building story counts when both match the Cover Note verbatim (buildings commonly skip floor 4 or 13).\n"
+        "  * Minor spacing/casing differences in company names or minor formatting/wording preferences.\n"
+        "  * Standard 1-year renewal terms cleanly derived from a Cover Note quotation/effective date.\n"
+        "  * Grouped or condensed sub-limit rows (e.g., combining identical $5,000 Crime sub-limits on one row) as long as every sub-limit and deductible is accurately stated.\n"
+        "- Keep `critical_issues` concise, deduplicated, and strictly factual.\n"
         "- Keep `advisory_notes` to at most 5 concise non-blocking observations.\n"
         "- Write `summary` as ONE concise broker-facing sentence."
     )

@@ -911,3 +911,279 @@ def test_agent2_timeout_and_refusal_degrade_gracefully(monkeypatch):
     assert pkg_refusal["proposal_audit"]["audit_status"] == "error"
     assert "refusal" in (pkg_refusal["proposal_audit"].get("error") or "").lower()
 
+
+# ==============================================================================
+# Interactive E&O Audit Triage Tests (dismiss / reopen / apply_fixes)
+# ==============================================================================
+
+
+def _make_isolated_audit_request(tmp_path):
+    """Create an isolated SQLite DB + User + Client + Submission + SignatureRequest with 2 open audit issues."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.core.database import Base
+    from app.models.entities import Client, SignatureRequest, Submission, User
+    from app.services.proposal_audit_service import enrich_audit_issues, recompute_audit_resolution_state
+
+    db_path = tmp_path / "test_audit_triage.db"
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = Session()
+
+    user = User(
+        email="broker@test.ca",
+        full_name="Kevin Day",
+        agency_name="Ocean Falls Insurance Services Limited",
+        hashed_password="x",
+    )
+    db.add(user)
+    db.flush()
+
+    client = Client(name="Northstar Commercial Clinics Ltd.", account_number="ACC-001", user_id=user.id)
+    db.add(client)
+    db.flush()
+
+    sub = Submission(client_id=client.id, broker_id=user.id, title="Northstar Renewal")
+    db.add(sub)
+    db.flush()
+
+    proposal_data = {
+        "named_insured": "Northstar Commercial Clinics Ltd.",
+        "carrier_name": "Summit Commercial MGA",
+        "policy_term_start": "Jan 11, 2027",
+        "policy_term_end": "Jan 11, 2028",
+        "quote_or_policy_ref": "Q-884120",
+        "coverage_sections": [
+            {
+                "section_title": "SECTION 4 - PROFESSIONAL LIABILITY",
+                "items": [
+                    {"coverage": "PLM008.1 Laser / IPL Treatment", "limit": "$2,000,000", "deductible": "$2,500", "premium": "$5,239"},
+                ],
+            }
+        ],
+        "payment_summary": {"policy_premium": "$5,239", "underwriter_fee": "$250", "total_annual_cost": "$5,489"},
+        "conditions": ["Mandatory patch test."],
+        "notable_exclusions": ["Cyber exclusion."],
+        "subjectivities": ["Written confirmation to bind."],
+        "recommended_coverages": ["Standalone Cyber Liability."],
+        "broker_review_flags": [],
+        "_mode": "review_draft",
+        "_quote_filename": "Quote_Q884120.pdf",
+        "_cover_note_text": "Suite 1110 in 10-story building; PLM008.1 Laser / IPL $5,000 deductible.",
+    }
+
+    pdf_bytes = generate_proposal_pdf(proposal_data=proposal_data, mode="review_draft")
+    pdf_file = tmp_path / "initial_proposal.pdf"
+    pdf_file.write_bytes(pdf_bytes)
+
+    audit = recompute_audit_resolution_state({
+        "audit_status": "needs_review",
+        "engine": "gpt-6.3-astra",
+        "page_count": 1,
+        "passed": False,
+        "repair_passes_run": 1,
+        "checklist": {},
+        "auto_fixed_issues": [],
+        "remaining_issues": enrich_audit_issues([
+            {
+                "code": "SUITE_STORY_QUIRK",
+                "severity": "major",
+                "field_or_section": "Page 1 — Location",
+                "expected_from_cover_note": "10 Stories",
+                "found_in_pdf": "Suite 1110 in 10 Stories",
+                "patch_instruction": "Confirm suite number.",
+            },
+            {
+                "code": "DEDUCTIBLE_MISMATCH_LASER",
+                "severity": "critical",
+                "field_or_section": "Section 4 — PLM008.1",
+                "expected_from_cover_note": "$5,000 deductible",
+                "found_in_pdf": "$2,500 deductible",
+                "patch_instruction": "Change PLM008.1 deductible from $2,500 to $5,000.",
+            },
+        ]),
+        "advisory_notes": [],
+        "summary": "2 items need review.",
+    })
+
+    req = SignatureRequest(
+        token="tok_audit_triage_test",
+        submission_id=sub.id,
+        client_id=client.id,
+        broker_id=user.id,
+        title="Proposed Summary of Coverage — Northstar",
+        blank_pdf_path=str(pdf_file),
+        blank_pdf_filename="Proposed_Summary_Northstar_REVIEW_DRAFT.pdf",
+        fields_schema_json="[]",
+        broker_review_flags_json="[]",
+        proposal_data_json=json.dumps(proposal_data),
+        proposal_audit_json=json.dumps(audit),
+        status="draft",
+    )
+    db.add(req)
+    db.commit()
+    db.refresh(req)
+    return db, user, req
+
+
+def test_audit_actions_dismiss_and_reopen_persist_state(tmp_path):
+    """Section 4.1 & 4.2: Dismissing issues persists status + broker_note & sets all_resolved; reopening flips it back."""
+    import asyncio
+    from app.api.esign import apply_proposal_audit_actions
+    from app.schemas.schemas import ProposalAuditActionRequest
+
+    db, user, req = _make_isolated_audit_request(tmp_path)
+    try:
+        initial_audit = json.loads(req.proposal_audit_json)
+        id1 = initial_audit["remaining_issues"][0]["id"]
+        id2 = initial_audit["remaining_issues"][1]["id"]
+        assert initial_audit["all_resolved"] is False
+
+        # Dismiss first item with broker note -> 1 item still open -> all_resolved still False
+        res1 = asyncio.run(
+            apply_proposal_audit_actions(
+                request_id=req.id,
+                payload=ProposalAuditActionRequest(
+                    action="dismiss",
+                    issue_ids=[id1],
+                    broker_note="Confirmed accurate — building skips 4th floor",
+                ),
+                db=db,
+                current_user=user,
+            )
+        )
+        aud1 = res1["proposal_audit"]
+        assert aud1["all_resolved"] is False
+        assert aud1["open_count"] == 1
+        assert aud1["dismissed_count"] == 1
+        item1 = next(i for i in aud1["remaining_issues"] if i["id"] == id1)
+        assert item1["resolution_status"] == "dismissed"
+        assert item1["broker_note"] == "Confirmed accurate — building skips 4th floor"
+        assert item1["resolved_by"] == "Kevin Day"
+
+        # Dismiss second item -> all open items cleared -> all_resolved True
+        res2 = asyncio.run(
+            apply_proposal_audit_actions(
+                request_id=req.id,
+                payload=ProposalAuditActionRequest(action="dismiss", issue_ids=[id2]),
+                db=db,
+                current_user=user,
+            )
+        )
+        aud2 = res2["proposal_audit"]
+        assert aud2["all_resolved"] is True
+        assert aud2["open_count"] == 0
+        assert aud2["dismissed_count"] == 2
+
+        # Reopen first item -> flips back to "open" and all_resolved False
+        res3 = asyncio.run(
+            apply_proposal_audit_actions(
+                request_id=req.id,
+                payload=ProposalAuditActionRequest(action="reopen", issue_ids=[id1]),
+                db=db,
+                current_user=user,
+            )
+        )
+        aud3 = res3["proposal_audit"]
+        assert aud3["all_resolved"] is False
+        assert aud3["open_count"] == 1
+        reopened = next(i for i in aud3["remaining_issues"] if i["id"] == id1)
+        assert reopened["resolution_status"] == "open"
+    finally:
+        db.close()
+
+
+def test_audit_actions_apply_fixes_patches_only_selected_and_leaves_dismissed_untouched(tmp_path, monkeypatch):
+    """Section 4.3: apply_fixes patches ONLY selected issue_ids, re-renders PDF, and leaves dismissed items untouched."""
+    import asyncio
+    from app.api.esign import apply_proposal_audit_actions
+    from app.core.config import settings
+    from app.schemas.schemas import ProposalAuditActionRequest
+    from app.services import proposal_pdf_service
+
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", "sk-test-mock")
+    db, user, req = _make_isolated_audit_request(tmp_path)
+    try:
+        initial_audit = json.loads(req.proposal_audit_json)
+        id_dismiss = initial_audit["remaining_issues"][0]["id"]
+        id_fix = initial_audit["remaining_issues"][1]["id"]
+
+        # 1. Dismiss the suite/story quirk first
+        asyncio.run(
+            apply_proposal_audit_actions(
+                request_id=req.id,
+                payload=ProposalAuditActionRequest(
+                    action="dismiss",
+                    issue_ids=[id_dismiss],
+                    broker_note="Building skips 4th floor",
+                ),
+                db=db,
+                current_user=user,
+            )
+        )
+
+        # 2. Mock Agent 1 targeted patch and verify ONLY id_fix is sent
+        captured_prompts = []
+
+        async def _fake_patch_agent1(system_prompt: str, user_prompt: str):
+            captured_prompts.append(user_prompt)
+            return json.dumps({
+                "named_insured": "Northstar Commercial Clinics Ltd.",
+                "carrier_name": "Summit Commercial MGA",
+                "policy_term_start": "Jan 11, 2027",
+                "policy_term_end": "Jan 11, 2028",
+                "quote_or_policy_ref": "Q-884120",
+                "coverage_sections": [
+                    {
+                        "section_title": "SECTION 4 - PROFESSIONAL LIABILITY",
+                        "items": [
+                            {"coverage": "PLM008.1 Laser / IPL Treatment", "limit": "$2,000,000", "deductible": "$5,000", "premium": "$5,239"},
+                        ],
+                    }
+                ],
+                "payment_summary": {"policy_premium": "$5,239", "underwriter_fee": "$250"},
+                "conditions": ["PLM008.1 Laser / IPL Mandatory Patch Test ($5,000 deductible)."],
+                "notable_exclusions": ["Cyber exclusion."],
+                "subjectivities": ["Written confirmation to bind."],
+                "recommended_coverages": ["Standalone Cyber Liability."],
+                "broker_review_flags": [],
+            })
+
+        monkeypatch.setattr(proposal_pdf_service, "_call_openai_astra_json", _fake_patch_agent1)
+
+        res = asyncio.run(
+            apply_proposal_audit_actions(
+                request_id=req.id,
+                payload=ProposalAuditActionRequest(
+                    action="apply_fixes",
+                    issue_ids=[id_fix],
+                ),
+                db=db,
+                current_user=user,
+            )
+        )
+
+        assert len(captured_prompts) == 1
+        assert "DEDUCTIBLE_MISMATCH_LASER" in captured_prompts[0]
+        assert "SUITE_STORY_QUIRK" not in captured_prompts[0]
+
+        aud = res["proposal_audit"]
+        assert aud["all_resolved"] is True
+        assert aud["open_count"] == 0
+        assert aud["dismissed_count"] == 1
+        assert aud["fixed_count"] == 1
+        by_id = {i["id"]: i for i in aud["remaining_issues"]}
+        assert by_id[id_dismiss]["resolution_status"] == "dismissed"
+        assert by_id[id_fix]["resolution_status"] == "fixed"
+
+        # Verify newly rendered PDF on disk actually has $5,000
+        db.refresh(req)
+        doc = fitz.open(req.blank_pdf_path)
+        pdf_txt = re.sub(r"\s+", " ", "\n".join(p.get_text("text", sort=True) for p in doc))
+        doc.close()
+        assert "$5,000" in pdf_txt
+    finally:
+        db.close()
+
+
