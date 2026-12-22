@@ -40,7 +40,7 @@ DATE_ONLY_REGEX = re.compile(
     re.I,
 )
 
-POLICY_REF_IN_FILENAME_REGEX = re.compile(r"(?<![A-Z0-9])([A-Z]{2,5}\d{4,10}[A-Z0-9\-]*)(?![A-Z0-9])")
+POLICY_REF_IN_FILENAME_REGEX = re.compile(r"(?<![A-Z0-9])([A-Z]{1,5}\d{4,10}[A-Z0-9\-]*)(?![A-Z0-9])")
 
 VERBOSE_EMPTY_CELLS = {
     "not separately stated",
@@ -290,6 +290,59 @@ def _reconcile_section_and_premiums(
     return cleaned_sections, payment_summary
 
 
+def _shorten_carrier_name(raw_carrier: str, max_len: int = 80) -> Tuple[str, Optional[str]]:
+    """
+    Keep Page 1 INSURER / MGA concise (<= 80 chars).
+    If the model packed a long multi-insurer subscription list into `carrier_name`,
+    return a clean primary MGA/insurer name plus the full subscription summary for `conditions`.
+    """
+    s = scrub_client_text(raw_carrier or "")
+    if not s:
+        return "Commercial Insurer", None
+    if len(s) <= max_len:
+        return s, None
+
+    # Split before long subscribing-insurer enumerations (" - Aviva, Zurich..." or " – Aviva...")
+    for sep in (" – ", " — ", " - ", "; "):
+        if sep in s:
+            head, tail = s.split(sep, 1)
+            if 4 <= len(head.strip()) <= max_len:
+                return head.strip(), f"Subscribing Insurers / Security: {tail.strip()}"
+
+    # Fallback: take first comma-separated primary insurer/MGA up to max_len
+    if "," in s:
+        first = s.split(",", 1)[0].strip()
+        if 4 <= len(first) <= max_len:
+            return first, f"Subscribing Insurers / Security: {s}"
+
+    return s[: max_len - 1].rstrip(" ,;-–—") + "…", f"Subscribing Insurers / Security: {s}"
+
+
+def _is_clean_form_title(title: str) -> bool:
+    """Reject raw scraped fragments like '$1,000', 'where provided', or tiny non-descriptive text."""
+    t = (title or "").strip(" -–—:;|.,")
+    if not t:
+        return False
+    if re.match(r"^(?:where provided|as attached|attached|included|per wording|see attached|n/?a|nil|none|\$[\d,.\s]+|\d+%?)$", t, re.I):
+        return False
+    # Reject fragments that start with a dollar sign or pure number
+    if re.match(r"^\$?\d", t):
+        return False
+    alpha_only = re.sub(r"[^A-Za-z]", "", t)
+    return len(alpha_only) >= 8
+
+
+def _format_short_date(dt: date) -> str:
+    return dt.strftime("%b %d, %Y").replace(" 0", " ")
+
+
+def _add_one_year(dt: date) -> date:
+    try:
+        return dt.replace(year=dt.year + 1)
+    except ValueError:
+        return dt.replace(month=2, day=28, year=dt.year + 1)
+
+
 def validate_and_reconcile_proposal(
     proposal_data: Dict[str, Any],
     declarations_form_codes: Optional[List[Dict[str, Any]]] = None,
@@ -299,16 +352,21 @@ def validate_and_reconcile_proposal(
     """
     Master deterministic validation gate. Mutates a clean copy of `proposal_data`,
     populates `broker_review_flags` (internal broker UI only), and guarantees
-    client-facing fields are scrubbed, reconciled, and form-code complete.
+    client-facing fields are concise (3–5 page target), scrubbed, reconciled,
+    and Cover-Note form-code complete.
     """
     data = dict(proposal_data or {})
     flags: List[Dict[str, str]] = list(data.get("broker_review_flags") or [])
 
-    # 1. Canonical Named Insured
+    # 1. Canonical Named Insured & Concise Page 1 Insurer / MGA (<= 80 chars)
     data["named_insured"] = canonicalize_named_insured(data.get("named_insured"))
     data["mailing_address"] = scrub_client_text(data.get("mailing_address") or "")
     data["occupancy"] = scrub_client_text(data.get("occupancy") or "")
-    data["carrier_name"] = scrub_client_text(data.get("carrier_name") or "Commercial Insurer")
+    concise_carrier, overflow_subscription_note = _shorten_carrier_name(
+        data.get("carrier_name") or "Commercial Insurer",
+        max_len=80,
+    )
+    data["carrier_name"] = concise_carrier
     data["locations"] = [
         scrub_client_text(loc)
         for loc in (data.get("locations") or [])
@@ -334,7 +392,7 @@ def validate_and_reconcile_proposal(
     data["quote_reference"] = raw_ref
     data["quote_or_policy_ref"] = raw_ref
 
-    # 3. Policy Term Sanity Check
+    # 3. Policy Term Sanity Check (auto-calculate 1-year term from single date instead of TBD)
     eff_str = scrub_client_text(data.get("effective_date") or data.get("policy_term_start") or "")
     exp_str = scrub_client_text(data.get("expiry_date") or data.get("policy_term_end") or "")
     qdate_str = scrub_client_text(data.get("quotation_date") or "")
@@ -344,27 +402,37 @@ def validate_and_reconcile_proposal(
     q_dt = parse_flexible_date(qdate_str)
     today = reference_today or date.today()
 
-    if eff_dt and not exp_dt:
-        try:
-            exp_dt = eff_dt.replace(year=eff_dt.year + 1)
-        except ValueError:
-            exp_dt = eff_dt.replace(month=2, day=28, year=eff_dt.year + 1)
-        exp_str = exp_dt.strftime("%b %d, %Y").replace(" 0", " ")
+    inferred_term = False
+    if not eff_dt and q_dt:
+        eff_dt = q_dt
+        exp_dt = _add_one_year(eff_dt)
+        inferred_term = True
+    elif eff_dt and not exp_dt:
+        exp_dt = _add_one_year(eff_dt)
+        inferred_term = True
 
-    if eff_dt:
-        eff_str = eff_dt.strftime("%b %d, %Y").replace(" 0", " ")
-        # Flag if effective date is > 60 days in the past relative to quotation_date or today
+    if inferred_term and eff_dt and exp_dt:
+        eff_str = _format_short_date(eff_dt)
+        exp_str = _format_short_date(exp_dt)
+        _add_flag(
+            flags,
+            "high",
+            "VERIFY_POLICY_TERM_DATES",
+            f"Verify 1-year policy term dates ({eff_str} – {exp_str}) — calculated from the single date shown on the Cover Note.",
+        )
+    elif eff_dt:
+        eff_str = _format_short_date(eff_dt)
         anchor = q_dt if (q_dt and q_dt >= today) else today
         if (anchor - eff_dt).days > 60:
             _add_flag(
                 flags,
                 "high",
                 "POLICY_TERM_IN_PAST",
-                f"Policy effective date ({eff_str}) is in the past relative to {anchor.strftime('%b %d, %Y')}. Confirm whether this should be the upcoming renewal year.",
+                f"Policy effective date ({eff_str}) is in the past relative to {_format_short_date(anchor)}. Confirm whether this should be the upcoming renewal year.",
             )
 
     if eff_dt and exp_dt:
-        exp_str = exp_dt.strftime("%b %d, %Y").replace(" 0", " ")
+        exp_str = _format_short_date(exp_dt)
         days = (exp_dt - eff_dt).days
         if days < 330 or days > 400:
             _add_flag(
@@ -373,6 +441,15 @@ def validate_and_reconcile_proposal(
                 "POLICY_TERM_NON_ANNUAL",
                 f"Policy term ({eff_str} – {exp_str}) spans {days} days instead of a standard 12-month term.",
             )
+    elif not eff_dt and not exp_dt:
+        eff_str = "TBD"
+        exp_str = ""
+        _add_flag(
+            flags,
+            "high",
+            "VERIFY_POLICY_TERM_DATES",
+            "No policy effective or expiry dates were found on the Cover Note. Enter the policy term before sending.",
+        )
 
     data["effective_date"] = eff_str
     data["expiry_date"] = exp_str
@@ -390,8 +467,14 @@ def validate_and_reconcile_proposal(
     data["coverage_sections"] = cleaned_sections
     data["payment_summary"] = payment_summary
 
-    # 5. Scrub all list fields (conditions, notable_exclusions, subjectivities, recommended_coverages)
-    for list_key in ("conditions", "notable_exclusions", "subjectivities", "recommended_coverages"):
+    # 5. Scrub & cap list fields to concise, high-signal bullets (max 10 per section)
+    bullet_caps = {
+        "conditions": 10,
+        "notable_exclusions": 10,
+        "subjectivities": 8,
+        "recommended_coverages": 8,
+    }
+    for list_key, max_bullets in bullet_caps.items():
         raw_items = data.get(list_key) or []
         clean_list: List[str] = []
         seen_low = set()
@@ -402,9 +485,15 @@ def validate_and_reconcile_proposal(
             if cleaned and cleaned.lower() not in seen_low:
                 seen_low.add(cleaned.lower())
                 clean_list.append(cleaned)
-        data[list_key] = clean_list
+        data[list_key] = clean_list[:max_bullets]
 
-    # 6. Declarations Form-Code Completeness Audit
+    # Add overflow subscription summary as one concise bullet in conditions if not already mentioned
+    if overflow_subscription_note:
+        cond_blob = " ".join(data["conditions"]).lower()
+        if "subscrib" not in cond_blob:
+            data["conditions"] = (data["conditions"][:9]) + [overflow_subscription_note]
+
+    # 6. Cover-Note-Only Form-Code Completeness Audit (skip boilerplate & raw scraped fragments!)
     if declarations_form_codes:
         serialized_upper = json.dumps(
             {
@@ -423,8 +512,11 @@ def validate_and_reconcile_proposal(
             title = scrub_client_text(fc.get("title") or "")
             if not code or contains_commission_leak(title):
                 continue
+            # Never append raw scraped fragments (e.g. "S.P.F NO.6 — $1,000" or "C77218 — where provided")
+            if not _is_clean_form_title(title):
+                continue
             if code not in serialized_upper:
-                entry = f"{code} — {title}" if title else f"{code} (Per Declarations)"
+                entry = f"{code} — {title}"
                 data["conditions"].append(entry)
                 serialized_upper += f" {code}"
                 missing_codes.append(code)
@@ -434,7 +526,7 @@ def validate_and_reconcile_proposal(
                 flags,
                 "info",
                 "DECLARATIONS_CODES_AUTO_APPENDED",
-                f"Auto-appended {len(missing_codes)} Declarations form/endorsement code(s) omitted by LLM into Key Conditions: {', '.join(missing_codes[:10])}.",
+                f"Auto-appended {len(missing_codes)} Cover Note endorsement(s) omitted by AI into Key Conditions: {', '.join(missing_codes[:8])}.",
             )
 
     # 7. Helpful E&O Broker Flags (internal only — never printed on client PDF)

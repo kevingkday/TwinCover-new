@@ -122,6 +122,13 @@ export const esignApi = {
     throw new Error('Proposal generation timed out after 5 minutes. Check Carrier Forms on This Deal below.');
   },
 
+  async regenerateProposalPdf(requestId, payload) {
+    return apiRequest(`/esign/requests/${requestId}/regenerate-proposal`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   async fetchBlankPdfArrayBuffer(requestId) {
     const blob = await apiRequest(`/esign/requests/${requestId}/blank.pdf`, {
       responseType: 'blob',

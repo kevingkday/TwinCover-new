@@ -187,6 +187,17 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
     }
   };
 
+  const [showAdvisoryFlags, setShowAdvisoryFlags] = useState(false);
+  const [regeneratingPdf, setRegeneratingPdf] = useState(false);
+  const [pdfVersion, setPdfVersion] = useState(0);
+  const [proposalMetaEdit, setProposalMetaEdit] = useState({
+    named_insured: '',
+    policy_term_start: '',
+    policy_term_end: '',
+    carrier_name: '',
+    quote_or_policy_ref: '',
+    mode: 'review_draft',
+  });
   const [creating, setCreating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sendingSignuDoc, setSendingSignuDoc] = useState(false);
@@ -234,6 +245,42 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
       signer_position: req?.signer_position || '',
       broker_note: req?.broker_note || '',
     });
+    setShowAdvisoryFlags(false);
+    if (req?.proposal_metadata) {
+      setProposalMetaEdit({
+        named_insured: req.proposal_metadata.named_insured || '',
+        policy_term_start: req.proposal_metadata.policy_term_start || '',
+        policy_term_end: req.proposal_metadata.policy_term_end || '',
+        carrier_name: req.proposal_metadata.carrier_name || '',
+        quote_or_policy_ref: req.proposal_metadata.quote_or_policy_ref || '',
+        mode: req.proposal_metadata.mode || 'review_draft',
+      });
+    }
+  };
+
+  const handleRegenerateProposalPdf = async () => {
+    if (!selectedReq) return;
+    setRegeneratingPdf(true);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const updated = await esignApi.regenerateProposalPdf(selectedReq.id, {
+        named_insured: proposalMetaEdit.named_insured,
+        policy_term_start: proposalMetaEdit.policy_term_start,
+        policy_term_end: proposalMetaEdit.policy_term_end,
+        carrier_name: proposalMetaEdit.carrier_name,
+        quote_or_policy_ref: proposalMetaEdit.quote_or_policy_ref,
+        mode: proposalMetaEdit.mode,
+      });
+      syncSelectedRequest(updated);
+      setPdfVersion((v) => v + 1);
+      await loadTemplatesAndRequests();
+      setSuccessMsg('Instantly regenerated PDF with your updated metadata (no AI re-run required).');
+    } catch (err) {
+      setError(err.message || 'Failed to regenerate PDF.');
+    } finally {
+      setRegeneratingPdf(false);
+    }
   };
 
   useEffect(() => {
@@ -1041,89 +1088,215 @@ export default function RenewalSignPanel({ submission, onSubmissionRefresh }) {
             </div>
           </div>
 
-          {Array.isArray(selectedReq.broker_review_flags) && selectedReq.broker_review_flags.length > 0 && (
+          {/* Quick Editable Proposal Metadata Bar (Instant PDF Regenerate — No LLM Re-Run) */}
+          {selectedReq.proposal_metadata && (
             <div
               style={{
-                marginBottom: '14px',
-                padding: '12px 14px',
-                borderRadius: '10px',
-                background: '#FFFBEB',
-                border: '1px solid #FCD34D',
+                marginBottom: '12px',
+                padding: '10px 12px',
+                borderRadius: '9px',
+                background: '#F8FAFC',
+                border: '1px solid #CBD5E1',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
               }}
             >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: '8px',
-                  marginBottom: '8px',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 800, color: '#92400E' }}>
-                  <AlertTriangle size={15} />
-                  <span>Broker E&amp;O Review Flags ({selectedReq.broker_review_flags.length})</span>
-                </div>
-                <span style={{ fontSize: '11px', fontWeight: 600, color: '#B45309' }}>
-                  Internal broker checklist only — never printed on the client PDF
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <span style={{ fontSize: '11.5px', fontWeight: 800, color: '#0F172A' }}>
+                  Quick Proposal Header Edit (Instant PDF Re-Render — No AI Re-Run)
                 </span>
+                <button
+                  type="button"
+                  disabled={regeneratingPdf}
+                  onClick={handleRegenerateProposalPdf}
+                  className="btn btn-primary btn-sm"
+                  style={{ fontSize: '11.5px', padding: '5px 12px', display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <Sparkles size={12} />
+                  <span>{regeneratingPdf ? 'Regenerating...' : 'Regenerate PDF'}</span>
+                </button>
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                {selectedReq.broker_review_flags.map((flag, idx) => {
-                  const sev = String(flag?.severity || 'info').toLowerCase();
-                  const palette =
-                    sev === 'high'
-                      ? { bg: '#FEF2F2', border: '#FCA5A5', badgeBg: '#DC2626', text: '#991B1B', label: 'HIGH' }
-                      : sev === 'warning'
-                      ? { bg: '#FFFBEB', border: '#FDE68A', badgeBg: '#D97706', text: '#92400E', label: 'WARNING' }
-                      : { bg: '#EFF6FF', border: '#BFDBFE', badgeBg: '#2563EB', text: '#1E3A8A', label: 'INFO' };
-                  return (
-                    <div
-                      key={`${flag?.code || 'flag'}_${idx}`}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: '8px',
-                        padding: '7px 10px',
-                        borderRadius: '7px',
-                        background: palette.bg,
-                        border: `1px solid ${palette.border}`,
-                        fontSize: '12px',
-                        color: palette.text,
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: '10px',
-                          fontWeight: 800,
-                          color: '#FFFFFF',
-                          background: palette.badgeBg,
-                          padding: '2px 6px',
-                          borderRadius: '4px',
-                          flexShrink: 0,
-                          marginTop: '1px',
-                        }}
-                      >
-                        {palette.label}
-                      </span>
-                      <div style={{ lineHeight: 1.4 }}>
-                        {flag?.code && (
-                          <strong style={{ marginRight: '6px', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
-                            [{flag.code}]
-                          </strong>
-                        )}
-                        <span>{flag?.message || String(flag)}</span>
-                      </div>
-                    </div>
-                  );
-                })}
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(170px, 1.4fr) minmax(110px, 0.9fr) minmax(110px, 0.9fr) minmax(150px, 1.2fr) minmax(130px, 1fr)', gap: '8px', alignItems: 'end' }}>
+                <div>
+                  <label className="form-label" style={{ fontSize: '10.5px', marginBottom: '2px' }}>Named Insured</label>
+                  <input
+                    type="text"
+                    className="form-input"
+                    style={{ fontSize: '12px', padding: '5px 8px', background: '#FFFFFF' }}
+                    value={proposalMetaEdit.named_insured}
+                    onChange={(e) => setProposalMetaEdit((p) => ({ ...p, named_insured: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="form-label" style={{ fontSize: '10.5px', marginBottom: '2px' }}>Term Start</label>
+                  <input
+                    type="text"
+                    className="form-input"
+                    style={{ fontSize: '12px', padding: '5px 8px', background: '#FFFFFF' }}
+                    value={proposalMetaEdit.policy_term_start}
+                    onChange={(e) => setProposalMetaEdit((p) => ({ ...p, policy_term_start: e.target.value }))}
+                    placeholder="Jan 11, 2027"
+                  />
+                </div>
+                <div>
+                  <label className="form-label" style={{ fontSize: '10.5px', marginBottom: '2px' }}>Term End</label>
+                  <input
+                    type="text"
+                    className="form-input"
+                    style={{ fontSize: '12px', padding: '5px 8px', background: '#FFFFFF' }}
+                    value={proposalMetaEdit.policy_term_end}
+                    onChange={(e) => setProposalMetaEdit((p) => ({ ...p, policy_term_end: e.target.value }))}
+                    placeholder="Jan 11, 2028"
+                  />
+                </div>
+                <div>
+                  <label className="form-label" style={{ fontSize: '10.5px', marginBottom: '2px' }}>Insurer / MGA</label>
+                  <input
+                    type="text"
+                    className="form-input"
+                    style={{ fontSize: '12px', padding: '5px 8px', background: '#FFFFFF' }}
+                    value={proposalMetaEdit.carrier_name}
+                    onChange={(e) => setProposalMetaEdit((p) => ({ ...p, carrier_name: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="form-label" style={{ fontSize: '10.5px', marginBottom: '2px' }}>PDF Mode</label>
+                  <select
+                    className="form-select"
+                    style={{ fontSize: '12px', padding: '5px 8px', background: '#FFFFFF' }}
+                    value={proposalMetaEdit.mode}
+                    onChange={(e) => setProposalMetaEdit((p) => ({ ...p, mode: e.target.value }))}
+                  >
+                    <option value="review_draft">Review Draft (No Sign Page)</option>
+                    <option value="bind_ready">Bind-Ready (With Sign Page)</option>
+                  </select>
+                </div>
               </div>
             </div>
           )}
 
+          {/* Triage-First Broker E&O Review Flags (Max 5 High Expanded + Collapsed Advisory Accordion) */}
+          {Array.isArray(selectedReq.broker_review_flags) && selectedReq.broker_review_flags.length > 0 && (() => {
+            const allFlags = selectedReq.broker_review_flags;
+            const highAll = allFlags.filter((f) => String(f?.severity || '').toLowerCase() === 'high');
+            const visibleHigh = highAll.slice(0, 5);
+            const advisoryFlags = [
+              ...highAll.slice(5),
+              ...allFlags.filter((f) => String(f?.severity || '').toLowerCase() !== 'high'),
+            ];
+
+            const renderFlagRow = (flag, idx) => {
+              const sev = String(flag?.severity || 'info').toLowerCase();
+              const palette =
+                sev === 'high'
+                  ? { bg: '#FEF2F2', border: '#FCA5A5', badgeBg: '#DC2626', text: '#991B1B', label: 'HIGH' }
+                  : sev === 'warning'
+                  ? { bg: '#FFFBEB', border: '#FDE68A', badgeBg: '#D97706', text: '#92400E', label: 'WARNING' }
+                  : { bg: '#EFF6FF', border: '#BFDBFE', badgeBg: '#2563EB', text: '#1E3A8A', label: 'INFO' };
+              return (
+                <div
+                  key={`${flag?.code || 'flag'}_${idx}`}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: '8px',
+                    padding: '6px 10px',
+                    borderRadius: '7px',
+                    background: palette.bg,
+                    border: `1px solid ${palette.border}`,
+                    fontSize: '12px',
+                    color: palette.text,
+                  }}
+                >
+                  <span
+                    style={{
+                      fontSize: '10px',
+                      fontWeight: 800,
+                      color: '#FFFFFF',
+                      background: palette.badgeBg,
+                      padding: '2px 6px',
+                      borderRadius: '4px',
+                      flexShrink: 0,
+                      marginTop: '1px',
+                    }}
+                  >
+                    {palette.label}
+                  </span>
+                  <div style={{ lineHeight: 1.4 }}>
+                    {flag?.code && (
+                      <strong style={{ marginRight: '6px', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                        [{flag.code}]
+                      </strong>
+                    )}
+                    <span>{flag?.message || String(flag)}</span>
+                  </div>
+                </div>
+              );
+            };
+
+            return (
+              <div
+                style={{
+                  marginBottom: '14px',
+                  padding: '10px 14px',
+                  borderRadius: '10px',
+                  background: visibleHigh.length > 0 ? '#FFFBEB' : '#F8FAFC',
+                  border: `1px solid ${visibleHigh.length > 0 ? '#FCD34D' : '#E2E8F0'}`,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '8px',
+                    marginBottom: visibleHigh.length > 0 || showAdvisoryFlags ? '8px' : '0',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: '12.5px', fontWeight: 800, color: visibleHigh.length > 0 ? '#92400E' : '#334155' }}>
+                    <AlertTriangle size={14} />
+                    <span>
+                      Broker E&amp;O Triage: {visibleHigh.length} High Priority
+                      {advisoryFlags.length > 0 ? ` · ${advisoryFlags.length} Advisory` : ''}
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span style={{ fontSize: '11px', fontWeight: 600, color: '#64748B' }}>
+                      Broker-only — never printed on client PDF
+                    </span>
+                    {advisoryFlags.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvisoryFlags((prev) => !prev)}
+                        className="btn btn-secondary btn-sm"
+                        style={{ fontSize: '11px', padding: '3px 9px' }}
+                      >
+                        {showAdvisoryFlags
+                          ? `Hide ${advisoryFlags.length} Advisory Checks`
+                          : `Show ${advisoryFlags.length} Advisory Checks`}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {visibleHigh.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {visibleHigh.map(renderFlagRow)}
+                  </div>
+                )}
+                {showAdvisoryFlags && advisoryFlags.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', marginTop: visibleHigh.length > 0 ? '8px' : '0', paddingTop: visibleHigh.length > 0 ? '8px' : '0', borderTop: visibleHigh.length > 0 ? '1px dashed #CBD5E1' : 'none' }}>
+                    {advisoryFlags.map(renderFlagRow)}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {editorMode === 'pdf' ? (
             <InteractivePdfFormEditor
+              key={`${selectedReq.id}_${pdfVersion}`}
               requestId={selectedReq.id}
               fields={selectedReq.fields || []}
               values={fieldValues}

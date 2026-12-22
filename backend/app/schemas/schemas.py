@@ -742,6 +742,7 @@ class SignatureRequestResponse(BaseModel):
     fields: List[SignatureFieldSchema] = []
     filled_values: Optional[Dict[str, Any]] = None
     broker_review_flags: List[Dict[str, Any]] = []
+    proposal_metadata: Optional[Dict[str, Any]] = None
     legal_notice_text: Optional[str] = None
     status: str
     sign_path: str
@@ -886,4 +887,13 @@ class GenerateProposalFromQuoteRequest(BaseModel):
     custom_instructions: Optional[str] = None
     title: Optional[str] = None
     review_only: bool = False
+    mode: Optional[str] = None  # "review_draft" | "bind_ready"
+
+
+class RegenerateProposalPdfRequest(BaseModel):
+    named_insured: Optional[str] = None
+    policy_term_start: Optional[str] = None
+    policy_term_end: Optional[str] = None
+    carrier_name: Optional[str] = None
+    quote_or_policy_ref: Optional[str] = None
     mode: Optional[str] = None  # "review_draft" | "bind_ready"

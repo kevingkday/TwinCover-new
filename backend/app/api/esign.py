@@ -40,6 +40,7 @@ from app.schemas.schemas import (
     GenerateProposalFromQuoteRequest,
     PublicSignaturePageResponse,
     PublicSignatureSubmitRequest,
+    RegenerateProposalPdfRequest,
     SaveCompletedPdfRequest,
     SignatureRequestResponse,
     SignatureRequestUpdate,
@@ -76,6 +77,23 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
     except Exception:
         review_flags = []
 
+    proposal_metadata = None
+    if getattr(req, "proposal_data_json", None):
+        try:
+            pdata = json.loads(req.proposal_data_json)
+            if isinstance(pdata, dict):
+                proposal_metadata = {
+                    "named_insured": pdata.get("named_insured") or "",
+                    "policy_term_start": pdata.get("policy_term_start") or pdata.get("effective_date") or "",
+                    "policy_term_end": pdata.get("policy_term_end") or pdata.get("expiry_date") or "",
+                    "carrier_name": pdata.get("carrier_name") or "",
+                    "quote_or_policy_ref": pdata.get("quote_or_policy_ref") or pdata.get("quote_reference") or "",
+                    "mode": pdata.get("_mode") or ("review_draft" if "REVIEW_DRAFT" in (req.blank_pdf_filename or "").upper() else "bind_ready"),
+                    "quote_filename": pdata.get("_quote_filename") or "",
+                }
+        except Exception:
+            proposal_metadata = None
+
     return {
         "id": req.id,
         "token": req.token,
@@ -94,6 +112,7 @@ def _serialize_request(req: SignatureRequest, db: Session) -> Dict[str, Any]:
         "fields": fields_raw,
         "filled_values": filled_vals,
         "broker_review_flags": review_flags,
+        "proposal_metadata": proposal_metadata,
         "legal_notice_text": req.legal_notice_text,
         "status": req.status,
         "sign_path": f"/sign/{req.token}",
@@ -811,6 +830,9 @@ async def _execute_generate_proposal(
     )
 
     broker_review_flags = proposal_data.get("broker_review_flags") or []
+    persisted_proposal = dict(proposal_data)
+    persisted_proposal["_mode"] = effective_mode
+    persisted_proposal["_quote_filename"] = quote_filename
 
     req = SignatureRequest(
         token=secrets.token_urlsafe(32),
@@ -826,11 +848,123 @@ async def _execute_generate_proposal(
         blank_pdf_filename=out_filename,
         fields_schema_json=json.dumps(fields_schema),
         broker_review_flags_json=json.dumps(broker_review_flags),
+        proposal_data_json=json.dumps(persisted_proposal),
         legal_notice_text=legal_notice,
         status="draft",
         expires_at=datetime.now(timezone.utc) + timedelta(days=14),
     )
     db.add(req)
+    db.commit()
+    db.refresh(req)
+
+    return _serialize_request(req, db)
+
+
+@router.post("/requests/{request_id}/regenerate-proposal", response_model=SignatureRequestResponse)
+def regenerate_proposal_pdf_without_llm(
+    request_id: int,
+    payload: RegenerateProposalPdfRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Instantly re-render a Proposed Summary of Coverage PDF with broker-edited metadata
+    (Named Insured, Policy Term Start/End, Insurer/MGA, Quote Ref, or Draft vs. Bind-Ready mode)
+    WITHOUT re-running the LLM.
+    """
+    from app.services.quote_summary_validator import validate_and_reconcile_proposal
+
+    req = (
+        db.query(SignatureRequest)
+        .filter(SignatureRequest.id == request_id, SignatureRequest.broker_id == current_user.id)
+        .first()
+    )
+    if not req:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Proposal request not found.")
+    if req.status == "signed":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot regenerate a signed document.")
+    if not getattr(req, "proposal_data_json", None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This document was not generated from a proposal payload and cannot be regenerated directly.",
+        )
+
+    pdata = json.loads(req.proposal_data_json)
+    quote_filename = pdata.get("_quote_filename") or ""
+    prev_mode = pdata.get("_mode") or "review_draft"
+
+    if payload.named_insured is not None and payload.named_insured.strip():
+        pdata["named_insured"] = payload.named_insured.strip()
+    if payload.policy_term_start is not None:
+        pdata["policy_term_start"] = payload.policy_term_start.strip()
+        pdata["effective_date"] = payload.policy_term_start.strip()
+    if payload.policy_term_end is not None:
+        pdata["policy_term_end"] = payload.policy_term_end.strip()
+        pdata["expiry_date"] = payload.policy_term_end.strip()
+    if payload.carrier_name is not None and payload.carrier_name.strip():
+        pdata["carrier_name"] = payload.carrier_name.strip()
+    if payload.quote_or_policy_ref is not None:
+        pdata["quote_or_policy_ref"] = payload.quote_or_policy_ref.strip()
+        pdata["quote_reference"] = payload.quote_or_policy_ref.strip()
+
+    # Clear prior term-verification flags if broker explicitly provided both dates
+    if pdata.get("policy_term_start") and pdata.get("policy_term_end"):
+        pdata["broker_review_flags"] = [
+            f for f in (pdata.get("broker_review_flags") or [])
+            if f.get("code") not in ("VERIFY_POLICY_TERM_DATES", "POLICY_TERM_IN_PAST")
+        ]
+
+    validated = validate_and_reconcile_proposal(
+        proposal_data=pdata,
+        quote_filename=quote_filename or None,
+    )
+
+    raw_mode = (payload.mode or prev_mode or "review_draft").strip().lower()
+    effective_mode = raw_mode if raw_mode in ("review_draft", "bind_ready") else "review_draft"
+    is_review_draft = effective_mode == "review_draft"
+
+    agency_name = (current_user.agency_name or "").strip()
+    if not agency_name or agency_name.lower() == "twincover commercial advisors":
+        agency_name = "Ocean Falls Insurance Services Limited"
+
+    proposal_pdf_bytes = generate_proposal_pdf(
+        proposal_data=validated,
+        agency_name=agency_name,
+        broker_name=current_user.full_name or "Kevin Day",
+        broker_email=current_user.email or "kevin@oceanfallsinsurance.com",
+        quote_filename=quote_filename or None,
+        review_only=is_review_draft,
+        mode=effective_mode,
+    )
+
+    esign_dir = os.path.join(settings.EVIDENCE_VAULT_DIR, f"sub_{req.submission_id}", "esign")
+    os.makedirs(esign_dir, exist_ok=True)
+    safe_client = re.sub(r"[^a-zA-Z0-9._-]", "_", (validated.get("named_insured") or "Client"))[:40]
+    suffix = "_REVIEW_DRAFT" if is_review_draft else ""
+    out_filename = f"Proposed_Summary_of_Coverage_{safe_client}{suffix}.pdf"
+    new_path = os.path.join(esign_dir, f"proposal_{uuid.uuid4().hex[:10]}_{out_filename}")
+    with open(new_path, "wb") as f:
+        f.write(proposal_pdf_bytes)
+
+    fields_schema, _is_acro, legal_notice = pdf_esign_service.extract_acroform_fields(proposal_pdf_bytes)
+    for f_item in fields_schema:
+        low = f"{f_item.get('name', '')} {f_item.get('label', '')}".lower()
+        if req.signer_name and ("print name" in low or "printed_name" in low):
+            f_item["value"] = req.signer_name
+        elif req.signer_position and "position" in low:
+            f_item["value"] = req.signer_position
+
+    persisted = dict(validated)
+    persisted["_mode"] = effective_mode
+    persisted["_quote_filename"] = quote_filename
+
+    req.blank_pdf_path = new_path
+    req.blank_pdf_filename = out_filename
+    req.fields_schema_json = json.dumps(fields_schema)
+    req.broker_review_flags_json = json.dumps(validated.get("broker_review_flags") or [])
+    req.proposal_data_json = json.dumps(persisted)
+    req.legal_notice_text = legal_notice
+    req.title = f"Proposed Summary of Coverage{' (Review Draft)' if is_review_draft else ''} — {validated.get('named_insured') or 'Client'}"[:250]
     db.commit()
     db.refresh(req)
 

@@ -188,12 +188,15 @@ def init_db():
                 db.execute(text("ALTER TABLE carrier_form_templates ADD COLUMN is_shared BOOLEAN NOT NULL DEFAULT 0"))
             db.commit()
 
-        # Ensure broker_review_flags_json exists on existing SQLite signature_requests table
+        # Ensure broker_review_flags_json & proposal_data_json exist on existing SQLite signature_requests table
         sr_cols = [
             row[1] for row in db.execute(text("PRAGMA table_info(signature_requests)")).fetchall()
         ]
-        if sr_cols and "broker_review_flags_json" not in sr_cols:
-            db.execute(text("ALTER TABLE signature_requests ADD COLUMN broker_review_flags_json TEXT"))
+        if sr_cols:
+            if "broker_review_flags_json" not in sr_cols:
+                db.execute(text("ALTER TABLE signature_requests ADD COLUMN broker_review_flags_json TEXT"))
+            if "proposal_data_json" not in sr_cols:
+                db.execute(text("ALTER TABLE signature_requests ADD COLUMN proposal_data_json TEXT"))
             db.commit()
 
         users_missing_alias = db.query(User).filter(

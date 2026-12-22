@@ -168,45 +168,44 @@ async def extract_proposal_data_from_quote(
             except Exception:
                 pass
 
-    _emit("preprocessing", 15, "Scanning quote PDF, filtering marketing flyers & inventorying form codes...")
+    _emit("preprocessing", 15, "Slicing Cover Note pages & inventorying Cover Note form codes...")
     use_openai = bool((settings.OPENAI_API_KEY or "").strip())
     bundle = prepare_quote_extraction_bundle(
         pdf_bytes=quote_pdf_bytes,
         fallback_text=quote_text,
-        max_decl_chars=90000 if use_openai else 18000,
-        max_wording_chars=24000 if use_openai else 6000,
+        max_decl_chars=45000 if use_openai else 18000,
+        max_cover_note_pages=12,
     )
 
     declarations_text = bundle["declarations_text"]
-    wording_digest = bundle["wording_digest"]
     form_codes = bundle["form_codes"]
     sub_insurers = bundle["subscription_insurers"]
 
     form_code_summary = "\n".join(
-        f"- {fc['code']}: {fc['title'] or '(referenced on Declarations)'}"
+        f"- {fc['code']}: {fc['title']}"
         for fc in form_codes
-        if not fc.get("is_boilerplate")
+        if not fc.get("is_boilerplate") and fc.get("title")
     )
 
     system_prompt = (
-        "You are a senior Canadian commercial insurance broker & E&O compliance reviewer extracting an "
-        "exact, client-ready Proposed Summary of Coverage from a carrier insurance quotation.\n"
+        "You are a senior Canadian commercial insurance broker preparing a crisp, executive 3–5 page "
+        "Proposed Summary of Coverage strictly from the carrier's Cover Note / Quote Summary.\n"
         "Return ONLY valid JSON matching this schema (no commentary, no markdown):\n"
         "{\n"
-        '  "named_insured": "<exact canonical legal Named Insured from quote>",\n'
+        '  "named_insured": "<exact canonical legal Named Insured as printed on the Cover Note>",\n'
         '  "mailing_address": "<exact full mailing address including street, suite, city, province, postal code>",\n'
-        '  "occupancy": "<exact business operations / occupancy>",\n'
+        '  "occupancy": "<concise business operations / occupancy>",\n'
         '  "locations": ["<Location # and full address + construction class if shown>"],\n'
-        '  "carrier_name": "<actual MGA / Insurer name — never write AS PER SUBSCRIPTION FORM alone>",\n'
+        '  "carrier_name": "<CONCISE primary Insurer / MGA name <= 60 chars, e.g. \'Cansure / SPG Canada\' — NEVER list all subscribing syndicates here>",\n'
         '  "quote_or_policy_ref": "<actual policy or quote number code, NEVER a date>",\n'
-        '  "quotation_date": "<quotation date printed on the quote if any>",\n'
-        '  "policy_term_start": "<exact policy effective date>",\n'
-        '  "policy_term_end": "<exact policy expiry date>",\n'
+        '  "quotation_date": "<quotation date printed on the Cover Note if any>",\n'
+        '  "policy_term_start": "<exact policy effective date — if only one date appears, use it as start>",\n'
+        '  "policy_term_end": "<exact policy expiry date — calculate +1 year if only start date is printed>",\n'
         '  "coverage_sections": [\n'
         '    {\n'
         '      "section_title": "<exact coverage section title>",\n'
         '      "items": [\n'
-        '        {"coverage": "<coverage description + valuation/co-ins qualifier>", "deductible": "<exact deductible or SIR, or —>", "limit": "<exact limit / aggregate>", "premium": "<exact premium or Included>"}\n'
+        '        {"coverage": "<coverage description + valuation/co-ins qualifier>", "deductible": "<exact deductible or SIR, or —>", "limit": "<exact limit / aggregate>", "premium": "<exact premium on primary row ONLY, or Included>"}\n'
         '      ]\n'
         '    }\n'
         '  ],\n'
@@ -216,21 +215,22 @@ async def extract_proposal_data_from_quote(
         '    "minimum_retained_premium": "<exact minimum retained premium if shown, else empty string>",\n'
         '    "taxes": "<taxes if shown, else empty string>"\n'
         '  },\n'
-        '  "conditions": ["<clean client-facing policy conditions, valuation clauses, co-insurance, warranties, patch-test / photo / batch-number requirements, retroactive dates, co-pays, helpline rules>"],\n'
-        '  "notable_exclusions": ["<clean client-facing notable exclusions from the quote>"],\n'
-        '  "subjectivities": ["<ONLY the actual binding subjectivities stated in the quote>"],\n'
-        '  "recommended_coverages": ["<clean client-facing coverage recommendations based on actual gaps/exclusions>"],\n'
+        '  "conditions": ["<6 to 10 concise, high-signal bullets: valuation, co-insurance, warranties, retro dates, co-pays, and 1 single sentence summarizing subscribing insurers if multiple>"],\n'
+        '  "notable_exclusions": ["<6 to 10 concise, high-signal bullets of material exclusions shown on the Cover Note>"],\n'
+        '  "subjectivities": ["<ONLY the actual binding subjectivities stated on the Cover Note>"],\n'
+        '  "recommended_coverages": ["<4 to 6 concise, high-signal coverage recommendations based on actual gaps/exclusions>"],\n'
         '  "broker_review_flags": [\n'
-        '    {"severity": "high|warning|info", "code": "SHORT_CODE", "message": "<internal broker-only note about any missing data, ambiguity, or E&O item>"}\n'
+        '    {"severity": "high|warning|info", "code": "SHORT_CODE", "message": "<concise internal broker-only E&O note — keep total flags <= 8, prioritize high-impact E&O items>"}\n'
         '  ]\n'
         "}\n"
-        "HARD CLIENT-SAFETY & E&O RULES:\n"
-        "1. ZERO BROKER COMMISSION LEAKAGE: NEVER include broker commission percentages or dollar amounts anywhere in client-facing fields.\n"
-        "2. ZERO AI META-COMMENTARY IN CLIENT FIELDS: NEVER write phrases like 'inferred from', 'not shown in the supplied text', 'not expressly printed', 'not stated in the supplied', 'based on the provided excerpt', 'supplied text', or 'provided document' in any client-facing field. Put ALL internal uncertainties or missing-data notes ONLY in `broker_review_flags`.\n"
-        "3. STRICT SECTION SEPARATION: NEVER place Equipment Breakdown (BOILER.1 / Boiler & Machinery) under general 'Business Interruption Coverage'. Place it under 'EQUIPMENT BREAKDOWN COVERAGE' and explicitly note that any BI / Extra Expense inside it applies only to equipment breakdown losses.\n"
-        "4. PACKAGE PREMIUMS VS SUB-LIMITS: Put a package premium ONLY on the primary coverage row and set all included sub-rows to 'Included'. NEVER repeat a package premium on every sub-row and NEVER mistake a dollar limit for a premium.\n"
-        "5. MANDATORY HIGH-RISK E&O ITEMS: Capture every catastrophe/water deductible (Earthquake % & min, Flood, Sewer Back-Up, Water Escape), Property Extension sub-limits (e.g. Extra Expense), conditional valuation qualifiers (e.g. RC for 2022+ models vs ACV), Claims-Made Retroactive Dates, Combined/Shared Aggregate limits, ALL clinical/operational warranties & documentation requirements referenced on Declarations (even if no limit/premium is printed next to them), Legal Expense co-pays/helpline pre-authorization, and material exclusions.\n"
-        "6. CLEAN DATES & REFERENCE: Keep `policy_term_start`, `policy_term_end`, `quotation_date`, and `quote_or_policy_ref` distinct. Never put a date in `quote_or_policy_ref`."
+        "HARD CLIENT-SAFETY & 3–5 PAGE EXECUTIVE DISCIPLINE RULES:\n"
+        "1. COVER NOTE FIDELITY ONLY: Summarize ONLY what is shown on the Cover Note. If an attached extension endorsement is listed by title on the Cover Note without sub-limits printed on the Cover Note, list it as ONE single row (`Included` / `Per endorsement wording`) — NEVER enumerate 30–50 sub-extension rows from the wording appendix.\n"
+        "2. CONCISE PAGE 1 METADATA: Keep `carrier_name` <= 60 chars (primary Insurer/MGA only). If multiple subscribing insurers/syndicates appear, summarize them in ONE concise bullet in `conditions`.\n"
+        "3. ZERO BROKER COMMISSION LEAKAGE: NEVER include broker commission percentages or dollar amounts anywhere in client-facing fields.\n"
+        "4. ZERO AI META-COMMENTARY: NEVER write phrases like 'inferred from', 'not shown in the supplied text', 'not expressly printed', 'not stated in the supplied', 'based on the provided excerpt', 'supplied text', or 'provided document' in any client-facing field. Put ALL internal uncertainties or missing-data notes ONLY in `broker_review_flags`.\n"
+        "5. STRICT SECTION SEPARATION: NEVER place Equipment Breakdown (BOILER.1 / Boiler & Machinery) under general 'Business Interruption Coverage'. Place it under 'EQUIPMENT BREAKDOWN COVERAGE' and explicitly note that any BI / Extra Expense inside it applies only to equipment breakdown losses.\n"
+        "6. PACKAGE PREMIUMS VS SUB-LIMITS: Put a package premium ONLY on the primary coverage row and set all included sub-rows to 'Included'. NEVER repeat a package premium on every sub-row and NEVER mistake a dollar limit for a premium.\n"
+        "7. HIGH-SIGNAL CONCISENESS: Keep `conditions`, `notable_exclusions`, and `recommended_coverages` to 6–10 crisp, client-readable bullets (no exhaustive legal paragraphs)."
     )
 
     extra_note = (
@@ -240,42 +240,41 @@ async def extract_proposal_data_from_quote(
     )
 
     parts_prompt = [
-        f"ACCOUNT HINT: Named Insured = {client_name or 'Extract from quote'}"
+        f"ACCOUNT HINT: Named Insured = {client_name or 'Extract from Cover Note'}"
         + (f" | Address = {client_address}" if client_address else "")
         + (f" | Source Quote Filename = {quote_filename}" if quote_filename else "")
     ]
     if sub_insurers:
-        parts_prompt.append("SUBSCRIBING INSURERS FOUND:\n" + "\n".join(f"- {s}" for s in sub_insurers))
+        parts_prompt.append("SUBSCRIBING INSURERS ON COVER NOTE (summarize in 1 concise bullet under conditions, NOT in carrier_name):\n" + ", ".join(sub_insurers))
     if form_code_summary:
         parts_prompt.append(
-            "DETERMINISTIC DECLARATIONS FORM / ENDORSEMENT INVENTORY (ensure every relevant item is reflected):\n"
+            "COVER NOTE FORM / ENDORSEMENT INVENTORY (Cover Note pages only):\n"
             + form_code_summary
         )
     if extra_note:
         parts_prompt.append(extra_note)
-    parts_prompt.append(f"DECLARATIONS & QUOTE SCHEDULES:\n{declarations_text}")
-    if wording_digest:
-        parts_prompt.append(f"TARGETED WORDING DIGEST (Matched Schedules & Conditions):\n{wording_digest}")
-    parts_prompt.append("Return the verified client-ready JSON now:")
+    parts_prompt.append(f"COVER NOTE / QUOTE SUMMARY PAGES:\n{declarations_text}")
+    parts_prompt.append("Return the concise 3–5 page executive proposal JSON now:")
 
     user_prompt = "\n\n".join(parts_prompt)
 
     model_used = settings.LLM_MODEL
-    page_cnt = bundle.get("page_count") or 0
+    page_cnt = len(bundle.get("included_pages") or []) or (bundle.get("page_count") or 0)
+    total_cnt = bundle.get("page_count") or page_cnt
     code_cnt = len(form_codes or [])
     if use_openai:
         model_used = settings.OPENAI_PROPOSAL_MODEL or "gpt-6.3-astra"
         _emit(
             "extracting",
             32,
-            f"Scanned {page_cnt} page(s) & {code_cnt} form code(s). Extracting coverage schedules with {model_used}...",
+            f"Sliced {page_cnt} Cover Note page(s) (of {total_cnt}) & {code_cnt} form code(s). Extracting with {model_used}...",
         )
         raw_resp = await _call_openai_astra_json(system_prompt=system_prompt, user_prompt=user_prompt)
     else:
         _emit(
             "extracting",
             32,
-            f"Scanned {page_cnt} page(s) & {code_cnt} form code(s). Extracting coverage schedules with local AI...",
+            f"Sliced {page_cnt} Cover Note page(s) (of {total_cnt}) & {code_cnt} form code(s). Extracting with local AI...",
         )
         raw_resp = await ollama_client.generate(
             prompt=user_prompt,

@@ -1,21 +1,26 @@
 """
-Smart Quote-PDF Preprocessor & Deterministic Form-Code Inventory.
+Universal Cover-Note-Only Quote PDF Slicer & Form-Code Inventory.
 
-Handles short (5-page) and massive (150+ page) Canadian commercial insurance quote PDFs:
-1. Layout-preserving text extraction via PyMuPDF (`fitz`) with `pypdf` fallback,
+100% carrier-agnostic across all Canadian commercial insurers and MGAs:
+1. Layout-preserving text extraction via PyMuPDF (`pymupdf`) with `pypdf` fallback,
    preserving thin glyphs and Roman numerals (e.g., `Section I - Non Owned Automobile`).
-2. Filters out marketing inserts (e.g., wildfire flyers) while ALWAYS keeping all
-   Declarations, Quote Summary, Coverage Schedule, Subjectivities, and Subscription pages.
-3. Deterministically inventories every referenced form/endorsement code + title from
-   Declarations pages (even when no separate limit/deductible/premium is printed).
-4. Scans the full PDF for targeted wording pages matching those referenced codes
-   (`SUMMARY OF COVERAGES`, `SUBSCRIPTION FORM`, Legal Expense / Cyber / MedMal conditions)
-   and builds a compact structured digest so the LLM has exact facts without truncation.
+2. Sequential Cover-Note-only boundary detector starting from Page 1:
+   - Captures ONLY the Quote Summary / Cover Note / Declarations / Schedule /
+     Subjectivities / Subscription pages (hard cap: max 12 pages).
+   - Skips obvious marketing inserts (e.g., wildfire flyers, policyholder letters)
+     that contain no limits, deductibles, premiums, or form codes.
+   - Stops immediately when boilerplate policy wording begins (`STATUTORY CONDITIONS`,
+     `GENERAL POLICY CONDITIONS`, `GENERAL CONDITIONS`, `SHORT RATE TABLE`,
+     `STANDARD ENDORSEMENT SCHEDULE`, `INSURING AGREEMENT`, `COMMON EXCLUSIONS`,
+     or wording-appendix footers like `Page 1 of 13` / dense legal prose).
+   - NEVER expands attached multi-page endorsement wordings into proposal tables.
+3. Scopes deterministic form-code discovery and subscription insurer detection strictly
+   to the sliced Cover Note pages (never the wording appendix).
 """
 import io
 import logging
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set
 
 from pypdf import PdfReader
 
@@ -29,8 +34,8 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
-# Matches Canadian commercial insurance form / endorsement codes such as:
-# C20001.4, CGE070.7, BOILER.1, PLM008.1, PL023.1, C77197.5, LMA5528A, IBC 2100, SEF 94, SPF 6
+# Matches commercial insurance form / endorsement codes requiring at least one digit
+# (e.g., C20001.4, CGE070.7, BOILER.1, PLM008.1, PL023.1, C77197.5, LMA5528A, IBC 2100, SEF 94, SPF 6)
 FORM_CODE_REGEX = re.compile(
     r"(?<![A-Z0-9])("
     r"BOILER(?:\.\d+[A-Z]?|\d+[A-Z0-9.]*)"
@@ -43,28 +48,70 @@ FORM_CODE_REGEX = re.compile(
     r")(?![A-Z0-9])"
 )
 
-# Codes that are purely generic statutory/policy-jacket boilerplate unless they carry specific conditions
+# Generic statutory/policy-jacket boilerplate codes that don't need separate bullet callouts
 PURE_BOILERPLATE_CODES = frozenset({
-    "C10001", "C10001.1", "C10001.2", "C10001.3", "C10001.4",
-    "C10002", "C10002.1", "C10002.2", "C10002.3",
+    "C10001", "C10001.1", "C10001.2", "C10001.3", "C10001.4", "C10001.5", "C10001.6",
+    "C10002", "C10002.1", "C10002.2", "C10002.3", "C10002.4", "C10002.5",
+    "C10005", "C10005.1", "C10005.2", "C10005.3",
+    "C10007", "C10007.1", "C10007.2", "C10007.3",
     "C60001", "C60001.1", "C60001.2", "C60001.3",
 })
 
+# Non-quote marketing flyers / policyholder letters (skipped without stopping the Cover Note walk)
 MARKETING_INSERT_SIGNALS = (
     "dear policyholder",
     "wildfire defence systems",
     "wildfire defense systems",
+    "wildfire defense program",
+    "wildfire defence program",
     "wds canada",
     "introducing enhanced wildfire protection",
     "why choose",
     "about our company",
     "thank you for choosing",
+    "optional marketing flyer",
+    "enroll today",
 )
 
-DECLARATION_SIGNALS = (
+# Structural headings that signal the start of boilerplate policy wordings / appendices
+WORDING_BOUNDARY_HEADINGS = (
+    "statutory conditions",
+    "general policy conditions",
+    "general conditions",
+    "short rate table",
+    "short rate cancellation table",
+    "standard endorsement schedule",
+    "insuring agreement",
+    "common exclusions",
+    "policy wording",
+    "commercial property broad form wording",
+    "commercial general liability wording",
+    "summary of coverages",
+    "summary of extensions",
+    "basis of claim payment",
+    "perils insured",
+    "exclusions - property excluded",
+)
+
+# Signals that a page is still part of the Cover Note / Quote Summary / Schedule / Subscription
+COVER_NOTE_SCHEDULE_SIGNALS = (
     "quotation summary",
+    "quote summary",
     "insurance quotation",
+    "cover note",
     "declarations",
+    "coverage description",
+    "limit of insurance",
+    "total quoted premium",
+    "total annual premium",
+    "annual premium",
+    "policy fee",
+    "minimum retained",
+    "subjectivities",
+    "subject to:",
+    "subscription form",
+    "subscribing insurers",
+    "authorization / security",
     "section 1",
     "section 2",
     "section 3",
@@ -72,38 +119,16 @@ DECLARATION_SIGNALS = (
     "section 5",
     "section 6",
     "section 7",
-    "coverage description",
-    "limit of insurance",
-    "total quoted premium",
-    "policy fee",
-    "minimum retained",
-    "subject to",
-    "subjectivities",
-    "applicable to all",
-    "subscription form",
-    "subscribing insurers",
-    "equipment breakdown",
-    "boiler.1",
+    "form #",
 )
 
-TARGETED_WORDING_SIGNALS = (
-    "summary of coverages",
-    "summary of extensions",
-    "subscription form",
-    "subscribing insurers",
-    "authorization / security",
-    "co-payment",
-    "co-pay",
-    "hourly rate",
-    "helpline",
-    "pre-authorization",
-    "retroactive date",
-    "patch test",
-    "photographs",
-    "batch number",
-    "extra expense",
-    "botox",
-    "spoilage",
+# Wording appendix multi-page footer like "Page 1 of 13" or "Page 1 of 36"
+WORDING_PAGE_OF_REGEX = re.compile(r"\bpage\s+(\d+)\s+of\s+(\d+)\b", re.I)
+
+# Reject scraped fragments that are not meaningful endorsement titles
+BAD_TITLE_FRAGMENTS = re.compile(
+    r"^(?:where provided|as attached|attached|included|per wording|see attached|n/?a|nil|none|\$[\d,.\s]+|\d+%?)$",
+    re.I,
 )
 
 
@@ -115,10 +140,8 @@ def normalize_extracted_text(text: str) -> str:
     if not text:
         return ""
     s = text.replace("\r\n", "\n").replace("\r", "\n")
-    # Collapse excessive spaces within lines but preserve single spaces around Roman numerals
     lines = []
     for raw_line in s.split("\n"):
-        # Replace non-breaking spaces with regular spaces
         line = raw_line.replace("\u00a0", " ").replace("\u202f", " ")
         line = re.sub(r"[ \t]{3,}", "  ", line).rstrip()
         lines.append(line)
@@ -129,7 +152,7 @@ def normalize_extracted_text(text: str) -> str:
 
 def extract_pages_layout_preserving(pdf_bytes: bytes) -> List[Dict[str, Any]]:
     """
-    Extract page-by-page text using PyMuPDF (`fitz`) with `sort=True` for layout fidelity
+    Extract page-by-page text using PyMuPDF (`pymupdf`) with `sort=True` for layout fidelity
     and thin-glyph preservation (standalone `I`, Roman numerals, aligned tables).
     Falls back to `pypdf` if PyMuPDF is unavailable.
     """
@@ -138,7 +161,6 @@ def extract_pages_layout_preserving(pdf_bytes: bytes) -> List[Dict[str, Any]]:
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
         try:
             for idx, page in enumerate(doc, start=1):
-                # `sort=True` preserves visual reading order and table rows; flags keep ligatures/thin glyphs intact
                 txt = page.get_text("text", sort=True) or ""
                 pages.append({
                     "page": idx,
@@ -149,7 +171,6 @@ def extract_pages_layout_preserving(pdf_bytes: bytes) -> List[Dict[str, Any]]:
             doc.close()
         return pages
 
-    # Fallback: pypdf
     reader = PdfReader(io.BytesIO(pdf_bytes))
     for idx, page in enumerate(reader.pages, start=1):
         try:
@@ -186,52 +207,163 @@ def pages_from_tagged_text(tagged_text: str) -> List[Dict[str, Any]]:
 
 
 def _is_marketing_noise_page(text: str) -> bool:
+    """Detect standalone marketing inserts / policyholder letters with no quote schedule data."""
     low = (text or "").lower()
     if not low.strip():
         return True
     has_marketing = any(sig in low for sig in MARKETING_INSERT_SIGNALS)
-    has_schedule = any(
+    if not has_marketing:
+        return False
+    has_quote_data = any(
         sig in low
         for sig in (
             "quotation summary",
+            "quote summary",
             "limit of insurance",
             "deductible",
             "total quoted premium",
+            "total annual premium",
             "section 1",
             "section 2",
             "section 3",
             "section 4",
             "subscription form",
+            "subscribing insurers",
         )
     )
-    return has_marketing and not has_schedule
+    has_currency = bool(re.search(r"\$\s*[0-9]{1,3}(?:,[0-9]{3})+", text))
+    has_form_codes = bool(FORM_CODE_REGEX.search(text))
+    return not (has_quote_data or has_currency or has_form_codes)
 
 
-def _is_declarations_or_schedule_page(page_num: int, text: str) -> bool:
-    low = (text or "").lower()
-    if _is_marketing_noise_page(text):
+def _is_wording_boundary_page(page_num: int, text: str) -> bool:
+    """
+    Generic, carrier-agnostic detector for the start of boilerplate policy wordings /
+    attached endorsement schedules. Never triggers on Page 1.
+    """
+    if page_num <= 1:
         return False
-    hits = sum(1 for sig in DECLARATION_SIGNALS if sig in low)
-    if hits >= 2:
+    txt = (text or "").strip()
+    if not txt:
+        return False
+    low = txt.lower()
+
+    # Keep Subscription Form / Subscribing Insurers pages if encountered right after schedules
+    if any(k in low for k in ("subscription form", "subscribing insurers", "authorization / security")):
+        return False
+
+    # Count Cover Note / Quote Schedule signals vs. wording boundary signals
+    cover_note_hits = sum(1 for sig in COVER_NOTE_SCHEDULE_SIGNALS if sig in low)
+    has_quote_header = any(
+        k in low[:500]
+        for k in ("quotation summary", "quote summary", "insurance quotation", "cover note", "declarations")
+    )
+
+    # 1. Explicit boilerplate wording heading near top or as a standalone heading line
+    top_chunk = low[:1200]
+    for heading in WORDING_BOUNDARY_HEADINGS:
+        if heading in top_chunk:
+            # Allow a Cover Note declarations page that merely lists "Statutory Conditions" in a table row
+            if has_quote_header and cover_note_hits >= 3:
+                continue
+            # Check if it appears as a prominent heading line (or repeated across wording prose)
+            heading_line_pat = re.compile(rf"(?im)^\s*(?:section\s+[a-z0-9.\-]+\s*[-–—:]\s*)?{re.escape(heading)}\b")
+            if heading_line_pat.search(txt[:1600]) or heading in (
+                "statutory conditions",
+                "general policy conditions",
+                "short rate table",
+                "short rate cancellation table",
+                "standard endorsement schedule",
+                "insuring agreement",
+                "common exclusions",
+                "summary of coverages",
+            ):
+                if not (has_quote_header and cover_note_hits >= 3):
+                    return True
+
+    # 2. Multi-page wording footer (e.g. "Page 1 of 13", "Page 1 of 36") on a non-summary page
+    m_page_of = WORDING_PAGE_OF_REGEX.search(txt)
+    if m_page_of:
+        p_cur = int(m_page_of.group(1))
+        p_tot = int(m_page_of.group(2))
+        if p_tot >= 8 and p_cur == 1 and not has_quote_header and cover_note_hits < 3:
+            return True
+
+    # 3. Dense legal prose with very low tabular/currency density (typical wording body page)
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    long_prose_lines = sum(1 for ln in lines if len(ln) >= 75)
+    currency_hits = len(re.findall(r"\$\s*[0-9]", txt))
+    if (
+        len(txt) >= 1600
+        and long_prose_lines >= 14
+        and currency_hits <= 2
+        and cover_note_hits == 0
+        and any(k in low for k in ("hereinafter", "we will not pay", "this policy does not insure", "in the event of", "the insurer shall"))
+    ):
         return True
-    # First page is almost always the quote summary / cover declarations
-    if page_num == 1 and len(low) > 80:
-        return True
-    # Pages containing explicit form tables ("FORM # ... COVERAGE")
-    if "form #" in low or "applicable to all" in low or "subjectivities" in low:
-        return True
+
     return False
 
 
-def discover_declarations_form_codes(decl_pages: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+def slice_cover_note_pages(
+    all_pages: List[Dict[str, Any]],
+    max_pages: int = 12,
+) -> Dict[str, Any]:
     """
-    Deterministically extract every form/endorsement code + title referenced on the
-    Declarations / Quote Summary pages — including endorsements/warranties that have
-    no separate dollar limit, deductible, or premium printed next to them.
+    Walk sequentially from Page 1, skipping marketing inserts and stopping immediately
+    at the boilerplate policy wording boundary (capped at `max_pages` Cover Note pages).
     """
-    found: Dict[str, Dict[str, str]] = {}
+    cover_note_pages: List[Dict[str, Any]] = []
+    skipped_marketing_pages: List[int] = []
+    wording_boundary_page: Optional[int] = None
 
-    for p in decl_pages:
+    for p in all_pages:
+        pnum = p["page"]
+        txt = p.get("text") or ""
+        if _is_marketing_noise_page(txt):
+            skipped_marketing_pages.append(pnum)
+            continue
+        if _is_wording_boundary_page(pnum, txt):
+            wording_boundary_page = pnum
+            break
+        cover_note_pages.append(p)
+        if len(cover_note_pages) >= max_pages:
+            break
+
+    # Safety fallback if page 1 was blank/marketing and nothing was collected
+    if not cover_note_pages and all_pages:
+        cover_note_pages = [p for p in all_pages[:max_pages] if not _is_marketing_noise_page(p.get("text") or "")] or all_pages[:4]
+
+    return {
+        "cover_note_pages": cover_note_pages,
+        "skipped_marketing_pages": skipped_marketing_pages,
+        "wording_boundary_page": wording_boundary_page,
+    }
+
+
+def _clean_endorsement_title(raw_title: str) -> str:
+    """Clean a candidate endorsement title from a Cover Note line; return '' if it is a raw fragment."""
+    t = re.sub(r"\s+\$[\d,]+.*$", "", raw_title or "").strip()
+    t = re.sub(r"\s+\d+(?:\.\d+)?%.*$", "", t).strip()
+    t = re.sub(r"\s{2,}.*$", "", t).strip()
+    t = t.strip(" -–—:;|.,\t")
+    if not t or BAD_TITLE_FRAGMENTS.match(t):
+        return ""
+    # Require at least 4 alphabetic characters and 2 words or a clear descriptive word
+    alpha_chars = re.sub(r"[^A-Za-z]", "", t)
+    if len(alpha_chars) < 5:
+        return ""
+    return t[:140]
+
+
+def discover_declarations_form_codes(cover_note_pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Deterministically extract form/endorsement codes + clean titles referenced ONLY on
+    the sliced Cover Note / Declarations pages — never from the wording appendix.
+    """
+    found: Dict[str, Dict[str, Any]] = {}
+
+    for p in cover_note_pages:
         pnum = p.get("page", 1)
         lines = (p.get("text") or "").splitlines()
         for idx, line in enumerate(lines):
@@ -241,26 +373,21 @@ def discover_declarations_form_codes(decl_pages: List[Dict[str, Any]]) -> List[D
             for match in FORM_CODE_REGEX.finditer(stripped):
                 raw_code = match.group(1).strip()
                 norm_code = re.sub(r"\s+", " ", raw_code.upper())
-                # Filter false positives like standalone currency or short noise (e.g. "C1", "P1")
                 if len(norm_code) < 4:
                     continue
                 if re.match(r"^(?:C|P|S)\d{1,2}$", norm_code):
                     continue
-                # Extract title on the same line after the code (and optional continuation line)
                 after = stripped[match.end():].strip(" -–—:|\t")
-                # Strip trailing dollar/rate/premium columns to keep the clean endorsement title
-                title_clean = re.sub(r"\s+\$[\d,]+.*$", "", after).strip()
-                title_clean = re.sub(r"\s+\d+(?:\.\d+)?%.*$", "", title_clean).strip()
-                title_clean = re.sub(r"\s{2,}.*$", "", title_clean).strip()
+                title_clean = _clean_endorsement_title(after)
                 if not title_clean and idx + 1 < len(lines):
                     nxt = lines[idx + 1].strip()
                     if nxt and not FORM_CODE_REGEX.search(nxt[:16]):
-                        title_clean = re.sub(r"\s+\$[\d,]+.*$", "", nxt).strip()[:120]
+                        title_clean = _clean_endorsement_title(nxt)
 
                 if norm_code not in found or (not found[norm_code]["title"] and title_clean):
                     found[norm_code] = {
                         "code": norm_code,
-                        "title": title_clean[:140],
+                        "title": title_clean,
                         "page": str(pnum),
                         "is_boilerplate": norm_code in PURE_BOILERPLATE_CODES,
                     }
@@ -268,11 +395,11 @@ def discover_declarations_form_codes(decl_pages: List[Dict[str, Any]]) -> List[D
     return list(found.values())
 
 
-def extract_subscription_insurers(pages: List[Dict[str, Any]]) -> List[str]:
-    """Extract subscribing insurer names & percentage shares from Subscription Form pages."""
+def extract_subscription_insurers(cover_note_pages: List[Dict[str, Any]]) -> List[str]:
+    """Extract subscribing insurer names & percentage shares strictly from Cover Note pages."""
     insurers: List[str] = []
     seen: Set[str] = set()
-    for p in pages:
+    for p in cover_note_pages:
         low = (p.get("text") or "").lower()
         if not any(k in low for k in ("subscription form", "subscribing insurers", "authorization / security", "percentage share")):
             continue
@@ -288,66 +415,18 @@ def extract_subscription_insurers(pages: List[Dict[str, Any]]) -> List[str]:
     return insurers[:12]
 
 
-def build_targeted_wording_digest(
-    all_pages: List[Dict[str, Any]],
-    decl_page_nums: Set[int],
-    form_codes: List[Dict[str, str]],
-    max_chars: int = 18000,
-) -> str:
-    """
-    Scan non-declarations pages (even in a 150-page quote PDF) for pages matching discovered
-    form codes that contain high-value wording schedules:
-    - SUMMARY OF COVERAGES tables (e.g. CGE070.7 Extra Expense $50,000)
-    - SUBSCRIPTION FORM / Security tables
-    - Legal Expense / Cyber / Professional Liability conditions (co-pay, helpline, retro dates, warranties)
-    """
-    code_tokens = [fc["code"].lower() for fc in form_codes if not fc.get("is_boilerplate")]
-    scored_pages: List[Tuple[int, int, str]] = []
-
-    for p in all_pages:
-        pnum = p["page"]
-        if pnum in decl_page_nums:
-            continue
-        txt = p.get("text") or ""
-        if not txt or _is_marketing_noise_page(txt):
-            continue
-        low = txt.lower()
-        signal_hits = sum(1 for sig in TARGETED_WORDING_SIGNALS if sig in low)
-        code_hits = sum(1 for c in code_tokens if c in low)
-        if signal_hits == 0 and code_hits == 0:
-            continue
-        # Only pull pages that carry concrete schedule/condition signals (skip pure boilerplate definitions)
-        if signal_hits >= 1 or (code_hits >= 1 and any(k in low for k in ("limit", "deductible", "exclusion", "warranty", "condition", "retroactive"))):
-            score = signal_hits * 3 + code_hits * 2
-            scored_pages.append((score, pnum, txt))
-
-    scored_pages.sort(key=lambda x: (-x[0], x[1]))
-    chosen: List[Tuple[int, str]] = []
-    budget = 0
-    for _score, pnum, txt in scored_pages:
-        snippet = txt[:3200]
-        block = f"[Wording Digest — Page {pnum}]\n{snippet}"
-        if budget + len(block) > max_chars and chosen:
-            continue
-        chosen.append((pnum, block))
-        budget += len(block)
-        if budget >= max_chars:
-            break
-
-    chosen.sort(key=lambda x: x[0])
-    return "\n\n".join(blk for _p, blk in chosen)
-
-
 def prepare_quote_extraction_bundle(
     pdf_bytes: Optional[bytes] = None,
     fallback_text: str = "",
-    max_decl_chars: int = 60000,
-    max_wording_chars: int = 18000,
+    max_decl_chars: int = 45000,
+    max_cover_note_pages: int = 12,
+    max_wording_chars: int = 0,  # Kept for backwards-compatible signature; always Cover-Note-only
 ) -> Dict[str, Any]:
     """
-    Master preprocessor entry point:
-    Returns full Declarations/Schedule text (marketing stripped), deterministic form-code inventory,
-    targeted wording digest from deep policy pages, and subscribing insurer list.
+    Master Cover-Note-only preprocessor entry point:
+    Slices ONLY the Cover Note / Quote Summary / Declarations / Subjectivities /
+    Subscription pages before boilerplate policy wording begins (max 12 pages),
+    inventories Cover-Note-only form codes, and returns a compact bundle for the LLM.
     """
     if pdf_bytes:
         all_pages = extract_pages_layout_preserving(pdf_bytes)
@@ -362,31 +441,20 @@ def prepare_quote_extraction_bundle(
             "subscription_insurers": [],
             "page_count": 0,
             "included_pages": [],
+            "skipped_marketing_pages": [],
+            "wording_boundary_page": None,
         }
 
-    # Select all Declarations, Quote Summary, Coverage Schedule, Subjectivities & Subscription pages
-    decl_pages: List[Dict[str, Any]] = []
-    for p in all_pages:
-        if _is_declarations_or_schedule_page(p["page"], p["text"]):
-            decl_pages.append(p)
+    sliced = slice_cover_note_pages(all_pages, max_pages=max_cover_note_pages)
+    cover_note_pages = sliced["cover_note_pages"]
+    included_page_nums = sorted(p["page"] for p in cover_note_pages)
 
-    # Safety fallback: if heuristic selected nothing, keep non-marketing first 12 pages
-    if not decl_pages:
-        decl_pages = [p for p in all_pages[:12] if not _is_marketing_noise_page(p["text"])] or all_pages[:8]
-
-    decl_page_nums = {p["page"] for p in decl_pages}
-    form_codes = discover_declarations_form_codes(decl_pages)
-    subscription_insurers = extract_subscription_insurers(all_pages)
-    wording_digest = build_targeted_wording_digest(
-        all_pages=all_pages,
-        decl_page_nums=decl_page_nums,
-        form_codes=form_codes,
-        max_chars=max_wording_chars,
-    )
+    form_codes = discover_declarations_form_codes(cover_note_pages)
+    subscription_insurers = extract_subscription_insurers(cover_note_pages)
 
     decl_text_parts: List[str] = []
     budget = 0
-    for p in decl_pages:
+    for p in cover_note_pages:
         chunk = f"[Page {p['page']}]\n{p['text']}"
         if budget + len(chunk) > max_decl_chars and decl_text_parts:
             break
@@ -395,9 +463,11 @@ def prepare_quote_extraction_bundle(
 
     return {
         "declarations_text": "\n\n".join(decl_text_parts),
-        "wording_digest": wording_digest,
+        "wording_digest": "",  # Intentionally empty: Cover-Note-only extraction
         "form_codes": form_codes,
         "subscription_insurers": subscription_insurers,
         "page_count": len(all_pages),
-        "included_pages": sorted(decl_page_nums),
+        "included_pages": included_page_nums,
+        "skipped_marketing_pages": sliced["skipped_marketing_pages"],
+        "wording_boundary_page": sliced["wording_boundary_page"],
     }
